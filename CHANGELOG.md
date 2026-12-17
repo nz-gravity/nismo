@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-17
+
 - Replace the 0.1 API with the fixed beta=1 nested importance sampler, weighted
   DE, stretch and random walks, optional independent Morph pool and NPZ export.
   See the [migration guide](docs/index.md) before upgrading.
