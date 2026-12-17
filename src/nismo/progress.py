@@ -1,138 +1,92 @@
-"""Optional terminal progress reporting for NISMO runs."""
+"""Live evidence diagnostics from cached values; never evaluates the model."""
 
-from __future__ import annotations
+import sys
+from time import perf_counter
 
-from collections.abc import Callable, Mapping
-from typing import Protocol
+import numpy as np
 
-from .exceptions import MissingOptionalDependency
-
-ProgressValue = float | int
-ProgressInfo = Mapping[str, ProgressValue]
-ProgressCallback = Callable[[ProgressInfo], None]
-ProgressOption = bool | ProgressCallback | None
-
-
-class ProgressReporter(Protocol):
-    """Internal interface shared by terminal and callback reporters."""
-
-    @property
-    def is_active(self) -> bool:
-        """Whether the reporter consumes per-iteration update payloads."""
-
-    def update(self, info: ProgressInfo) -> None:
-        """Consume one completed-iteration progress snapshot."""
-
-    def close(self, termination_reason: str) -> None:
-        """Close resources and display the terminal reason."""
+from .quadrature import (
+    estimated_live_logz,
+    finalize_quadrature,
+    log_volume,
+    remaining_dlogz,
+)
 
 
-class _NullProgress:
-    @property
-    def is_active(self) -> bool:
-        return False
+class RunProgress:
+    """A throttled update line for terminals and notebook output streams.
 
-    def update(self, info: ProgressInfo) -> None:
-        del info
-
-    def close(self, termination_reason: str) -> None:
-        del termination_reason
-
-
-class _CallbackProgress:
-    def __init__(self, callback: ProgressCallback) -> None:
-        self._callback = callback
-
-    @property
-    def is_active(self) -> bool:
-        return True
-
-    def update(self, info: ProgressInfo) -> None:
-        self._callback(info)
-
-    def close(self, termination_reason: str) -> None:
-        del termination_reason
-
-
-class _TqdmProgress:
-    def __init__(self, *, n_live: int) -> None:
-        try:
-            from tqdm.auto import tqdm
-        except ImportError as error:  # pragma: no cover - environment dependent
-            raise MissingOptionalDependency(
-                "progress=True requires tqdm; install NISMO with the 'progress' extra"
-            ) from error
-        self._bar = tqdm(
-            total=None,
-            desc=f"NISMO nlive={n_live}",
-            unit="it",
-            dynamic_ncols=True,
-            mininterval=0.2,
-            delay=0.2,
-            bar_format="{desc}: iter: {n} [{elapsed}, {rate_fmt}{postfix}]",
-        )
-        self._postfix: dict[str, str | int] = {}
-
-    @property
-    def is_active(self) -> bool:
-        return True
-
-    def update(self, info: ProgressInfo) -> None:
-        iteration = int(info["iteration"])
-        self._postfix = {
-            "ncall": int(info["likelihood_calls"]),
-            "eff": f"{info['efficiency_percent']:.1f}%",
-            "logZ": f"{info['logz']:.3f}",
-            "logZerr": f"{info['logzerr']:.3f}",
-            "H": f"{info['information']:.3f}",
-        }
-        if "criterion_remaining_dlogz_met" in info:
-            self._postfix["dlog(z)"] = f"{info['remaining_dlogz']:.2e}"
-        if "criterion_live_logz_error_met" in info:
-            self._postfix["liveErr"] = f"{info['live_logz_error']:.2e}"
-        if "criterion_live_ess_met" in info:
-            self._postfix["ESSlive"] = f"{info['live_ess']:.1f}"
-        if int(info["proposal_update_failures"]):
-            self._postfix["propfail"] = int(info["proposal_update_failures"])
-        if int(info["proposal_revision"]):
-            self._postfix["prop"] = int(info["proposal_revision"])
-        if "criterion_logz_stability_met" in info:
-            self._postfix["stable"] = f"{info['logz_stability']:.2e}"
-        self._postfix["logPsi*"] = f"{info['threshold']:.3f}"
-        self._bar.set_postfix(self._postfix, refresh=False)
-        self._bar.update(max(0, iteration - self._bar.n))
-
-    def close(self, termination_reason: str) -> None:
-        del termination_reason
-        self._bar.delay = 0.0
-        self._bar.close()
-
-
-def create_progress_reporter(
-    progress: ProgressOption,
-    *,
-    max_iterations: int,
-    n_live: int,
-) -> ProgressReporter:
-    """Create a silent, callback, or optional tqdm progress reporter.
-
-    Parameters
-    ----------
-    progress
-        ``False``/``None`` for silence, ``True`` for the standard terminal live
-        display, or a callable receiving progress mappings.
-    max_iterations
-        Retained for reporter construction compatibility. Hard iteration limits
-        are not represented as a convergence percentage.
-    n_live
-        Static live-point count displayed in the bar description.
+    logZ and H include dead and remaining live contributions. remaining_logZ
+    is log(X * mean(psi_live)), while dlogZ is log(1 + Z_live / Z_dead).
+    There is no estimated percentage: the stopping iteration is unknown.
     """
-    if progress is True:
-        return _TqdmProgress(
-            n_live=n_live,
+
+    def __init__(self, enabled: bool, *, interval: float = 0.5):
+        self.enabled = enabled
+        self.interval = interval
+        self.started = perf_counter()
+        self.last_update = -np.inf
+        self.last_initialization_update = -np.inf
+        self.width = 0
+
+    def _write(self, message, *, final=False):
+        self.width = max(self.width, len(message))
+        print(
+            "\r" + message.ljust(self.width),
+            end="\n" if final else "",
+            file=sys.stderr,
+            flush=True,
         )
-    if progress is False or progress is None:
-        return _NullProgress()
-    if callable(progress):
-        return _CallbackProgress(progress)
-    raise TypeError("progress must be a bool, callable, or None")
+
+    def __enter__(self):
+        if self.enabled:
+            self._write("NIS | initializing")
+        return self
+
+    def update_initialization(self, *, evaluated, total, batch):
+        """Report completed samples in each initialization batch."""
+        if not self.enabled:
+            return
+        now = perf_counter()
+        if (
+            evaluated not in (0, total)
+            and now - self.last_initialization_update < self.interval
+        ):
+            return
+        self.last_initialization_update = now
+        self._write(
+            f"NIS | initializing | batch={batch} | evaluated={evaluated}/{total}"
+            f" | {now - self.started:.1f}s"
+        )
+
+    def update(self, *, dead, live, ncall, dlogz, status=None):
+        if not self.enabled:
+            return
+        now = perf_counter()
+        if status is None and now - self.last_update < self.interval:
+            return
+        self.last_update = now
+        dead_psi = np.asarray([point.log_psi for point in dead])
+        live_psi = np.asarray([point.log_psi for point in live])
+        logz_live = estimated_live_logz(
+            log_volume(len(dead), len(live), int(np.isneginf(dead_psi).sum())),
+            live_psi,
+        )
+        if np.any(np.isfinite(np.r_[dead_psi, live_psi])):
+            summary = finalize_quadrature(dead_psi, live_psi)
+            logz, information = summary.logz, summary.information
+            logz_dead = float(np.logaddexp.reduce(summary.dead_log_weights))
+        else:
+            logz, information, logz_dead = -np.inf, np.nan, -np.inf
+        delta = remaining_dlogz(logz_dead, logz_live)
+        self._write(
+            f"NIS | iter={len(dead)} | calls={ncall} | logZ={logz:.6f}"
+            f" | remaining_logZ={logz_live:.6f} | H={information:.6f}"
+            f" | dlogZ={delta:.6f}/{dlogz:g} | {now - self.started:.1f}s"
+            + (f" | {status}" if status else ""),
+            final=status is not None,
+        )
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self.enabled and exc_type is not None:
+            self._write(f"NIS | failed: {exc_type.__name__}: {exc}", final=True)

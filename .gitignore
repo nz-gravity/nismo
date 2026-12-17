@@ -21,3 +21,8 @@ dist/
 docs/_generated/
 
 test_out
+
+out/
+.ipynb_checkpoints/
+outdir*/
+examples/lvk/post_comp/

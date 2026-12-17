@@ -1,71 +1,58 @@
-# NISMO documentation
+# NISMO 0.2 migration guide
 
-This directory contains only user-facing documentation for the NISMO software
-API. Design reports, implementation plans, benchmark outputs, generated plots,
-and LaTeX build artifacts are intentionally kept out of the API documentation.
+The distribution and import name are both `nismo`. Version 0.2 replaces the 0.1
+sampler API. For an old analysis, install `python -m pip install nismo==0.1.4`
+in its own environment. For exact reproduction of experiments from the
+pre-migration main branch, use commit `bc59ac7` with its original lockfile.
+The [previous examples](../legacy/examples) and [benchmarks](../legacy/benchmarks)
+use that implementation. The existing `analysis/` directory also targets the old API.
 
-## Start here
+## Quick start
 
-1. [Quick start](quickstart.md) — install NISMO, define a model, fit a Morph,
-   run the sampler, and consume weighted samples.
-2. [Configuration](configuration.md) — choose a proposal, stopping policy,
-   resource limits, and replacement queue.
-3. [Results and diagnostics](results.md) — interpret evidence, posterior
-   weights, history, termination, plots, and run-health summaries.
-4. [Public API](api.md) — signatures and contracts for every supported public
-   object.
+From this checkout, install with `python -m pip install -e .`. This example
+uses a normalized Gaussian prior and likelihood. Its posterior is known, so
+it also provides a check on the evidence calculation.
 
-## Installation choices
+```python
+import numpy as np
+from nismo import GaussianProposal, Model, NestedImportanceSampler
 
-```bash
-# Recommended user installation
-python -m pip install "nismo[all]"
-
-# Core API with a custom Proposal implementation
-python -m pip install nismo
-
-# Select only the optional features you need
-python -m pip install "nismo[morph,progress]"
+prior = GaussianProposal([0.0], [[4.0]])
+likelihood = GaussianProposal([1.0], [[1.0]])
+posterior = GaussianProposal([0.8], [[0.8]])
+model = Model(("x",), likelihood.log_prob, prior.log_prob)
+result = NestedImportanceSampler(
+    model=model, importance=posterior, nlive=64, seed=42
+).run(dlogz=0.1, max_iterations=2000, print_progress=False)
+np.testing.assert_allclose(result.logz, -0.5 * (np.log(10 * np.pi) + 0.2))
+print(result.logz, result.logzerr, result.termination_reason)
 ```
 
-The optional extras are:
+For an unknown posterior, see the [Morph fit](../examples/gaussian_morph_nis.py)
+and [study guide](../examples/README.md).
 
-| Extra | Provides |
-|---|---|
-| `morph` | `MorphProposal.fit(...)` through MorphZ 0.4.1 or newer |
-| `plot` | Matplotlib plotting helpers |
-| `progress` | tqdm output for `run(progress=True)` |
-| `all` | All three user extras |
+## Updating 0.1 programs
 
-NISMO supports Python 3.10 or newer and is tested on Python 3.10–3.12.
+| 0.1 | 0.2 |
+| --- | --- |
+| `CallableModel` with vectorized callbacks | `Model(names, log_likelihood, log_prior)` with one vector in and one scalar out |
+| `MorphProposal.fit` | `MorphImportance.fit(samples, parameter_names=names, seed=0)` |
+| `NISMOSampler(importance_morph=q, n_live=n, rng=42, model=model)` | `NestedImportanceSampler(importance=q, nlive=n, seed=42, model=model)` |
+| `run(progress=True)` | `run(print_progress=True)` |
+| `result.success` | Check `result.termination_reason` for `dlogz` or `flat_log_psi` |
+| `output_path` and run history files | `result.save(directory)` and `NISResult.load(directory)` |
 
-## Core numerical contract
+The fixed beta=1 algorithm defaults to constrained differential evolution.
+Set `move_weights` for stretch or random-walk mixtures. Previous proposal schemes,
+tempering, parallel replacement queues and stopping policies have no direct
+equivalent. Set `dlogz` explicitly when comparing results. See the
+[methodology](../METHODOLOGY.md) for assumptions and limitations.
 
-NISMO uses natural logarithms and batch arrays with shape `(n, ndim)`.
-For parameter point `theta`, the model supplies a likelihood `L(theta)` and a
-normalized prior `pi(theta)`. A fixed normalized importance density `q0(theta)`
-and `0 < beta <= 1` define
+## Development snapshots
 
-```text
-g_beta(theta) = q0(theta)**beta / C_beta
-log_psi_beta = log_likelihood + log_prior - beta * log_q0 + log_C_beta
-```
-
-`beta=1` is the standard sampler and has `C_beta=1` exactly. For `beta<1`,
-NISMO estimates `C_beta` by direct Monte Carlo and initializes `mor-rwalk` or
-`s-rwalk` from a finite importance-resampled candidate batch. Their random-walk
-MH correction targets the same diffused `q0**beta` density.
-
-The importance density must have support everywhere that `L * pi` is nonzero.
-NISMO cannot diagnose a mode that is absent from both the importance fit and
-the live population. Missing support can therefore bias the evidence and
-posterior without producing a numerical error.
-
-The sampler uses deterministic prior-volume shrinkage. For `beta<1`,
-`result.logzerr` combines the standard theoretical nested-sampling
-approximation `sqrt(H / n_live)` with the estimated Monte Carlo uncertainty in
-`log_C_beta`. It remains an incomplete error budget: it does not cover an
-imperfect Morph fit, missing modes, finite-pool approximation, correlated
-finite-length walks, or the heuristic adaptive proposal. Calibrate the full
-procedure with repeated seeds and known benchmarks appropriate to the target
-problem.
+Replace `from morphnis import ...` with `from nismo import ...`. The existing
+development `result.npz` formats 1 and 2 remain readable. Old public 0.1 run
+histories require the original software. The shell CSV reader and LVK demo
+plotters recognize the previous development label. New LVK commands use
+`--nismo-seed` and write under `nismo/`. Keep historical files unchanged and
+start fresh output directories when the sampler version or settings change.

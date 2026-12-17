@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- Replace the 0.1 API with the fixed beta=1 nested importance sampler, weighted
+  DE, stretch and random walks, optional independent Morph pool and NPZ export.
+  See the [migration guide](docs/index.md) before upgrading.
+- Add reproducible analytical studies, notebooks, LVK and pulsar timing examples.
+- Support Python 3.9 with a SciPy fallback for the optional Morph proposal.
+
+### Previous development work superseded by 0.2
+
 - Added opt-in vectorized independent `s-rwalk` chains and ordered/rolling
   process scheduling with bounded outstanding work, full-chain call
   reservations, and coordinator-only single-death quadrature.

@@ -1,1 +1,0 @@
-"""NISMO tests."""
