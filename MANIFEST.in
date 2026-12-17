@@ -1,6 +1,9 @@
 include CHANGELOG.md CITATION.cff CONTRIBUTING.md LICENSE NOTICE README.md RELEASING.md
 recursive-include docs *.md
-recursive-include examples *.py
+include METHODOLOGY.md
+recursive-include examples *.py *.ipynb *.md *.csv *.prior *.sbatch *.sh
+prune legacy
+global-exclude .ipynb_checkpoints/*
 prune analysis
 prune benchmarks
 prune tests

@@ -1,234 +1,154 @@
-"""Pure log-space nested-sampling quadrature."""
-
-from __future__ import annotations
+"""Deterministic expected nested-sampling volumes and log-space sums."""
 
 from dataclasses import dataclass
 
 import numpy as np
-from numpy.typing import ArrayLike, NDArray
-from scipy.special import logsumexp
-
-from .exceptions import NumericalInvariantError
 
 
-@dataclass(frozen=True, slots=True)
-class QuadratureSummary:
-    """Final evidence, posterior weights, information, and uncertainty."""
-
-    logz: float
-    information: float
-    logzerr: float
-    log_contributions: NDArray[np.float64]
-    log_posterior_weights: NDArray[np.float64]
+def _positive_integer(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
 
 
-@dataclass(frozen=True, slots=True)
-class LiveLogStats:
-    """Reusable reductions of a single committed live set."""
-
-    log_normalizer: float
-    effective_sample_size: float
-
-
-def live_log_stats(live_log_psi: ArrayLike) -> LiveLogStats:
-    values = np.asarray(live_log_psi, dtype=float)
-    if values.ndim != 1 or len(values) < 2:
-        raise ValueError("live_log_psi must be one-dimensional with length >= 2")
-    if np.any(np.isnan(values)) or np.any(np.isposinf(values)):
-        raise NumericalInvariantError("live_log_psi contains NaN or positive infinity")
-    offset = float(np.max(values))
-    if np.isneginf(offset):
-        return LiveLogStats(-np.inf, float(len(values)))
-    with np.errstate(over="ignore"):
-        centered = values - offset
-    log_sum = float(logsumexp(centered))
-    log_sum_squared = float(logsumexp(2.0 * centered))
-    ess = float(np.clip(np.exp(2.0 * log_sum - log_sum_squared), 1.0, len(values)))
-    if np.all(values == values[0]):
-        ess = float(len(values))
-    return LiveLogStats(offset + log_sum, ess)
-
-
-def update_log_weighted_mean(
-    log_total: float,
-    mean: float,
-    log_contribution: float,
-    value: float,
-) -> tuple[float, float]:
-    """Add one positive log-space contribution to a weighted mean.
-
-    Parameters
-    ----------
-    log_total
-        Logarithm of the current total weight, or ``-inf`` when empty.
-    mean
-        Current weighted mean. Ignored when ``log_total == -inf``.
-    log_contribution
-        Logarithm of the new non-negative weight.
-    value
-        Value associated with the new weight.
-
-    Returns
-    -------
-    tuple
-        Updated ``(log_total, weighted_mean)``.
-    """
-    if np.isneginf(log_contribution):
-        return log_total, mean
-    if np.isneginf(log_total):
-        return log_contribution, value
-    new_log_total = float(np.logaddexp(log_total, log_contribution))
-    old_fraction = float(np.exp(log_total - new_log_total))
-    new_fraction = float(np.exp(log_contribution - new_log_total))
-    return new_log_total, old_fraction * mean + new_fraction * value
-
-
-def estimate_information(
-    *,
-    logz_dead: float,
-    dead_log_psi_mean: float,
-    logz_live: float,
-    live_log_psi: ArrayLike,
-    logz_total: float,
-    live_log_normalizer: float | None = None,
-) -> float:
-    """Estimate current information from dead and remaining live mass.
-
-    This is the same discrete information calculation used at finalization,
-    expressed incrementally for progress reporting.
-
-    Returns
-    -------
-    float
-        Non-negative information estimate in nats. Tiny negative round-off is
-        clipped to zero.
-    """
-    live_psi = np.asarray(live_log_psi, dtype=float)
-    if live_psi.ndim != 1 or len(live_psi) < 2:
-        raise ValueError("live_log_psi must be one-dimensional with length >= 2")
-    total_mean = 0.0
-    if np.isfinite(logz_dead):
-        total_mean += float(np.exp(logz_dead - logz_total)) * dead_log_psi_mean
-    if np.isfinite(logz_live):
-        positive = np.isfinite(live_psi)
-        live_normalizer = (
-            float(logsumexp(live_psi))
-            if live_log_normalizer is None
-            else live_log_normalizer
-        )
-        live_mean = float(
-            np.sum(np.exp(live_psi[positive] - live_normalizer) * live_psi[positive])
-        )
-        total_mean += float(np.exp(logz_live - logz_total)) * live_mean
-    return max(0.0, total_mean - logz_total)
+def _log_values(values: np.ndarray, name: str) -> np.ndarray:
+    values = np.asarray(values, dtype=float)
+    if values.ndim != 1 or np.any(np.isnan(values)) or np.any(np.isposinf(values)):
+        raise ValueError(f"{name} must be a vector of finite values or -inf")
+    return values
 
 
 def logdiffexp(log_a: float, log_b: float) -> float:
-    """Return ``log(exp(log_a) - exp(log_b))`` for ``log_a > log_b``.
+    """log(exp(a) - exp(b)), including equal inputs (zero mass => -inf)."""
+    if np.isnan(log_a) or np.isnan(log_b) or np.isposinf(log_a) or np.isposinf(log_b):
+        raise ValueError("logdiffexp requires finite inputs or -inf")
+    if log_b > log_a:
+        raise ValueError("log_a must be >= log_b")
+    if log_a == log_b:
+        return -np.inf
+    return float(log_a + np.log(-np.expm1(log_b - log_a)))
 
-    Raises
-    ------
-    ValueError
-        If the interval is not strictly positive.
+
+def log_volume(iteration: int, nlive: int, n_zero: int = 0) -> float:
+    """Remove initial zero-density ties with linear, not exponential, shrinkage.
+
+    k zero draws among N initial draws estimate positive q mass as (N-k)/N.
+    Subsequent positive levels use the usual expected log shrinkage.
     """
-    if not log_a > log_b:
-        raise ValueError("log_a must be greater than log_b")
-    return float(log_a + np.log1p(-np.exp(log_b - log_a)))
+    removed = min(iteration, n_zero)
+    if removed >= nlive:
+        raise ValueError("all initial pseudo-likelihoods are zero")
+    return float(np.log1p(-removed / nlive) - (iteration - removed) / nlive)
 
 
 def dead_log_contribution(
-    iteration: int,
-    n_live: int,
-    dead_log_psi: float,
+    iteration: int, nlive: int, log_psi: float, *, n_zero: int = 0
 ) -> tuple[float, float, float]:
-    """Return ``(log_x, log_delta_x, log_weight)`` for one dead point."""
-    if iteration < 1:
-        raise ValueError("iteration must be >= 1")
-    if n_live < 2:
-        raise ValueError("n_live must be >= 2")
-    log_x_prev = -(iteration - 1) / n_live
-    log_x = -iteration / n_live
-    log_delta_x = logdiffexp(log_x_prev, log_x)
-    return log_x, log_delta_x, log_delta_x + dead_log_psi
+    """Return (log X_i, log Delta X_i, log evidence contribution), i >= 1."""
+    _positive_integer(iteration, "iteration")
+    _positive_integer(nlive, "nlive")
+    _log_values(np.asarray([log_psi]), "log_psi")
+    log_x = log_volume(iteration, nlive, n_zero)
+    # The analytic gap avoids subtracting nearly equal log volumes at large i.
+    log_delta_x = (
+        -np.log(nlive)
+        if iteration <= n_zero
+        else log_volume(iteration - 1, nlive, n_zero) + np.log(-np.expm1(-1.0 / nlive))
+    )
+    return log_x, float(log_delta_x), float(log_delta_x + log_psi)
 
 
-def live_log_contributions(
-    log_x: float,
-    live_log_psi: ArrayLike,
-) -> NDArray[np.float64]:
-    """Return individual final-live log evidence contributions."""
-    values = np.asarray(live_log_psi, dtype=float)
-    if values.ndim != 1 or len(values) < 2:
-        raise ValueError("live_log_psi must be one-dimensional with length >= 2")
-    return np.asarray(log_x - np.log(len(values)) + values, dtype=np.float64)
-
-
-def estimated_live_logz(
-    log_x: float, live_log_psi: ArrayLike, *, live_log_normalizer: float | None = None
-) -> float:
-    """Return the mean-live estimate of remaining log evidence."""
-    if live_log_normalizer is not None:
-        return float(
-            log_x - np.log(len(np.asarray(live_log_psi))) + live_log_normalizer
+def live_log_contributions(log_x: float, live_log_psi: np.ndarray) -> np.ndarray:
+    live = _log_values(live_log_psi, "live_log_psi")
+    if live.size == 0 or not np.isfinite(log_x) or log_x > 0:
+        raise ValueError(
+            "live points must be nonempty and log_x must be finite and <= 0"
         )
-    contributions = live_log_contributions(log_x, live_log_psi)
-    return float(logsumexp(contributions))
+    return live + (log_x - np.log(live.size))
+
+
+def estimated_live_logz(log_x: float, live_log_psi: np.ndarray) -> float:
+    return float(np.logaddexp.reduce(live_log_contributions(log_x, live_log_psi)))
+
+
+def remaining_dlogz(logz_dead: float, logz_live: float) -> float:
+    """log(1 + Z_live/Z_dead); no dead mass means no stopping yet."""
+    _log_values(np.asarray([logz_dead, logz_live]), "log evidence")
+    if logz_dead == -np.inf:
+        return np.inf
+    return float(np.logaddexp(0.0, logz_live - logz_dead))
+
+
+@dataclass(frozen=True)
+class QuadratureSummary:
+    logz: float
+    logzerr: float
+    information: float
+    dead_log_x: np.ndarray
+    dead_log_delta_x: np.ndarray
+    dead_log_weights: np.ndarray
+    final_live_log_weights: np.ndarray
+    log_posterior_weights: np.ndarray
 
 
 def finalize_quadrature(
-    dead_log_weights: ArrayLike,
-    dead_log_psi: ArrayLike,
-    log_x: float,
-    live_log_psi: ArrayLike,
-    n_live: int,
+    dead_log_psi: np.ndarray, live_log_psi: np.ndarray
 ) -> QuadratureSummary:
-    """Combine dead and live contributions and calculate ``Z``, ``H``, error.
+    """Recompute everything from cached pseudo-likelihoods, without a model.
 
-    All inputs and outputs are in natural-log units except ``information``,
-    which is in nats and is non-negative.
+    Posterior weights are ordered as all dead points, then final live points.
+    H is the discrete KL information relative to q. sqrt(H/nlive) is the
+    usual NS approximation; it does not account for MCMC correlations.
     """
-    dead_weights = np.asarray(dead_log_weights, dtype=float)
-    dead_psi = np.asarray(dead_log_psi, dtype=float)
-    live_psi = np.asarray(live_log_psi, dtype=float)
-    if dead_weights.ndim != 1 or dead_psi.shape != dead_weights.shape:
-        raise ValueError("dead arrays must be one-dimensional with equal shape")
-    if live_psi.shape != (n_live,):
-        raise ValueError(f"live_log_psi must have shape ({n_live},)")
-
-    live_weights = live_log_contributions(log_x, live_psi)
-    contributions = np.concatenate((dead_weights, live_weights))
-    all_log_psi = np.concatenate((dead_psi, live_psi))
-    # Normalize after removing the common log-scale explicitly.  Calling
-    # ``logsumexp(contributions)`` and then subtracting that potentially very
-    # large-magnitude result loses precision in high-dimensional problems.
-    # Keeping the subtraction in the shifted frame makes the posterior
-    # weights normalize to working precision even when log(Z) is far from
-    # zero.
-    normalization_offset = float(np.max(contributions))
-    if not np.isfinite(normalization_offset):
-        raise NumericalInvariantError("final evidence is not finite")
-    shifted_contributions = contributions - normalization_offset
-    log_normalizer = float(logsumexp(shifted_contributions))
-    logz = normalization_offset + log_normalizer
-    if not np.isfinite(logz):
-        raise NumericalInvariantError("final evidence is not finite")
-    log_posterior_weights = shifted_contributions - log_normalizer
-    posterior_weights = np.exp(log_posterior_weights)
-    if not np.isclose(logsumexp(log_posterior_weights), 0.0, rtol=0.0, atol=1.0e-12):
-        raise NumericalInvariantError("posterior weights do not sum to one")
-    positive = posterior_weights > 0.0
-    information = float(
-        np.sum(posterior_weights[positive] * (all_log_psi[positive] - logz))
+    dead = _log_values(dead_log_psi, "dead_log_psi")
+    live = _log_values(live_log_psi, "live_log_psi")
+    nlive = live.size
+    _positive_integer(nlive, "nlive")
+    iteration = np.arange(1, dead.size + 1, dtype=float)
+    n_zero = int(np.count_nonzero(np.isneginf(dead)))
+    if np.any(np.isneginf(dead[n_zero:])):
+        raise ValueError("zero-density dead points must precede positive levels")
+    removed = np.minimum(iteration, n_zero)
+    if n_zero >= nlive:
+        raise ValueError("all initial pseudo-likelihoods are zero")
+    log_x = np.log1p(-removed / nlive) - (iteration - removed) / nlive
+    previous = np.r_[0.0, log_x[:-1]] if dead.size else np.array([])
+    log_delta = np.where(
+        iteration <= n_zero,
+        -np.log(nlive),
+        previous + np.log(-np.expm1(-1.0 / nlive)),
     )
-    if information < -1.0e-10:
-        raise NumericalInvariantError(
-            f"materially negative information estimate: {information}"
+    final_log_x = log_volume(dead.size, nlive, n_zero)
+    log_volumes = np.concatenate(
+        (log_delta, np.full(nlive, final_log_x - np.log(nlive)))
+    )
+    log_psi = np.concatenate((dead, live))
+    offset = float(np.max(log_psi))
+    if not np.isfinite(offset):
+        raise ValueError(
+            "all pseudo-likelihoods are zero; posterior weights are undefined"
         )
+    # Subtract a common likelihood scale BEFORE adding log volumes, so even
+    # constants near +/-1e12 retain accurately normalized posterior weights.
+    with np.errstate(over="ignore"):
+        centered = log_psi - offset
+    centered_weights = log_volumes + centered
+    log_normalizer = float(np.logaddexp.reduce(centered_weights))
+    log_posterior = centered_weights - log_normalizer
+    weights = np.exp(log_posterior)
+    positive = weights > 0
+    information = float(
+        np.sum(weights[positive] * (centered[positive] - log_normalizer))
+    )
+    if information < -1e-10:
+        raise ArithmeticError(f"negative information: {information}")
     information = max(0.0, information)
     return QuadratureSummary(
-        logz=logz,
+        logz=offset + log_normalizer,
+        logzerr=float(np.sqrt(information / nlive)),
         information=information,
-        logzerr=float(np.sqrt(information / n_live)),
-        log_contributions=contributions,
-        log_posterior_weights=log_posterior_weights,
+        dead_log_x=log_x,
+        dead_log_delta_x=log_delta,
+        dead_log_weights=log_delta + dead,
+        final_live_log_weights=live_log_contributions(final_log_x, live),
+        log_posterior_weights=log_posterior,
     )

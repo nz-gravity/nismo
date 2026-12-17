@@ -1,1857 +1,722 @@
-"""Serial fixed-importance nested sampler with selectable Morph proposals."""
+"""The beta=1 fixed-live nested importance sampler."""
 
-from __future__ import annotations
-
-import copy
-import os
-import time
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from typing import Any
+from collections.abc import Callable, Iterable
+from copy import deepcopy
+from dataclasses import asdict, replace
+from time import perf_counter
+from typing import Optional, Union
 
 import numpy as np
-from numpy.typing import NDArray
 
-from .adaptive import AdaptiveMorphController
-from .config import (
-    EnsembleRWalkSettings,
-    MORWalkSettings,
-    NISMOConfig,
-    ParallelSettings,
-    ProposalScheme,
-    SRWalkSettings,
-    TiePolicy,
-)
 from .constrained import (
-    BatchEvaluator,
-    ConstrainedAttempt,
-    ConstrainedDraw,
-    EvaluatedBatch,
-    EvaluatedPoint,
-    draw_constrained,
-    passes_constraint,
-    validate_proposal_sample,
+    ConstrainedSamplingError,
+    draw_constrained_de,
+    draw_constrained_mixture,
+    draw_constrained_rejection,
 )
-from .exceptions import ConfigurationError
-from .execution import ExecutionService, OrderedTasks
-from .mcmc import (
-    RWALK_CITATIONS,
-    SRWalkGeometry,
-    SRWalkSampler,
-    draw_ensemble_rwalk_constrained,
-    draw_srwalk_constrained,
-    eligible_survivor_indices,
-    prepare_srwalk_start,
+from .de import AdaptiveDE, DESettings
+from .diagnostics import Replacement, RunTrace
+from .evaluate import EvaluatedPoint, Evaluator
+from .importance import draw_importance, validate_importance
+from .model import Model
+from .moves import (
+    AdaptiveMoveWeights,
+    AdaptiveRWalk,
+    MoveWeights,
+    validate_stretch_scale,
 )
-from .model import CallableModel, Model
-from .output import normalize_output_path, prepare_output_directory
-from .progress import ProgressOption, create_progress_reporter
-from .proposals import MorphProposal, Proposal, RefittableProposal
-from .quadrature import (
-    dead_log_contribution,
-    estimate_information,
-    estimated_live_logz,
-    finalize_quadrature,
-    live_log_stats,
-    update_log_weighted_mean,
-)
-from .replacement import (
-    EvaluationCounts,
-    QueueAccounting,
-    ReplacementJob,
-    ReplacementQueue,
-    ReplacementResult,
-    ReplacementWorkerContext,
-    SRWalkTask,
-    build_replacement,
-    build_srwalk_batch,
-    build_srwalk_replacement,
-    prepare_replacement_snapshot,
-)
-from .results import EnsembleMoveHistory, NISMOResult, RunHistory, SRWalkDiagnostics
-from .stopping import (
-    SCIENTIFIC_TERMINATION_REASONS,
-    StoppingPolicy,
-    calculate_stopping_metrics,
-    evaluate_stopping_policy,
-)
-from .tempering import (
-    BetaTemperingDiagnostics,
-    exact_beta_diagnostics,
-    prepare_power_tempered_pool,
-)
+from .pool import MorphPool
+from .progress import RunProgress
+from .proposal import Proposal
+from .quadrature import _positive_integer
+from .result import NISResult
 
 
-def _as_generator(
-    rng: int | np.random.Generator,
-) -> np.random.Generator:
-    if isinstance(rng, np.random.Generator):
-        return rng
-    if isinstance(rng, bool) or not isinstance(rng, int):
-        raise TypeError("rng must be an integer seed or numpy.random.Generator")
-    return np.random.default_rng(rng)
+class NestedImportanceSampler:
+    """Nest over q with pseudo-likelihood L*pi/q; walks target constrained q.
 
+    Only beta=1 is supported. The importance density stays fixed throughout
+    the run. Validation draws and live draws are separate from fit data.
+    An instance runs once; construct a new instance to reproduce a seed.
+    de_n_steps counts all attempts; de_min_accepted is checked after the walk.
+    None selects the dimension-based defaults for de_n_steps and de_gamma,
+    and the configured default for de_min_accepted. de_jitter scales survivor standard deviations.
+    de_adapt adjusts scale and length only between completed walks. Failed
+    walks can recover via de_retries bounded restarts (default 3), each with a
+    fresh live start, smaller gamma and a larger capped budget. This retry
+    selection is heuristic; de_retries=0 enables fail-fast operation.
 
-def _get_seed_sequence(
-    rng: np.random.Generator,
-    nitems: int,
-) -> list[np.random.SeedSequence]:
-    """Create deterministic worker streams using Dynesty's pool rule."""
-    entropy = rng.integers(0, 2**63 - 1, size=4)
-    return np.random.SeedSequence(entropy).spawn(nitems)
+    morph_phase enables one pre-evaluated batch of morph_batch_size q draws,
+    including nlive randomly selected initial live points. The remaining draws
+    are consumed in random order, accepting the first above the current log_psi
+    threshold. Exhaustion switches permanently to the configured local walks.
+    No refills or Morph move-weight adaptation are performed.
+    morph_likelihood_map optionally evaluates the Morph batch likelihoods. It
+    takes an iterable of prior-valid points and must return their log likelihoods
+    in input order, as the model would evaluate them. The parent evaluates the
+    prior and q. Validation and post-pool walks use the scalar model callbacks.
 
-
-@dataclass(slots=True)
-class _MorphReplacementPool:
-    """Randomly ordered, pre-evaluated fixed-``q0`` replacement stream."""
-
-    evaluated: EvaluatedBatch
-    indices: NDArray[np.int64]
-    tie_breakers: NDArray[np.float64]
-    cursor: int = 0
-
-    @property
-    def remaining(self) -> int:
-        return len(self.indices) - self.cursor
-
-    def draw(
-        self,
-        *,
-        threshold: float,
-        threshold_tie_breaker: float,
-        tie_policy: TiePolicy,
-    ) -> ConstrainedAttempt | None:
-        """Return the first remaining passing draw, or exhaust the pool.
-
-        Retaining the randomized stream order makes this equivalent to
-        precomputing ordinary rejection proposals. Selecting proposals in
-        sorted ``log_psi0`` order would instead bias replacements toward the
-        active constraint.
-        """
-        start = self.cursor
-        while self.cursor < len(self.indices):
-            index = int(self.indices[self.cursor])
-            self.cursor += 1
-            tie_breaker = float(self.tie_breakers[index])
-            if not passes_constraint(
-                float(self.evaluated.log_psi0[index]),
-                tie_breaker,
-                threshold=threshold,
-                threshold_tie_breaker=threshold_tie_breaker,
-                tie_policy=tie_policy,
-            ):
-                continue
-            n_proposed = self.cursor - start
-            point = EvaluatedPoint(
-                theta=np.array(self.evaluated.theta[index], copy=True),
-                log_likelihood=float(self.evaluated.log_likelihood[index]),
-                log_prior=float(self.evaluated.log_prior[index]),
-                log_q0=float(self.evaluated.log_q0[index]),
-                log_psi0=float(self.evaluated.log_psi0[index]),
-                tie_breaker=tie_breaker,
-            )
-            draw = ConstrainedDraw(
-                point=point,
-                n_proposed=n_proposed,
-                n_valid=1,
-            )
-            return ConstrainedAttempt(
-                draw=draw,
-                reason=None,
-                n_proposed=n_proposed,
-                n_valid=1,
-            )
-        return None
-
-
-def _draw_replacement(
-    *,
-    config: NISMOConfig,
-    evaluator: BatchEvaluator,
-    proposal_morph: Proposal,
-    live_theta: NDArray[np.float64],
-    live_log_likelihood: NDArray[np.float64],
-    live_log_prior: NDArray[np.float64],
-    live_log_q0: NDArray[np.float64],
-    live_log_psi0: NDArray[np.float64],
-    live_tie_breakers: NDArray[np.float64],
-    worst: int,
-    threshold: float,
-    threshold_tie_breaker: float,
-    rng: np.random.Generator,
-    deadline: float | None,
-    srwalk_sampler: SRWalkSampler | None,
-    srwalk_factor: NDArray[np.float64] | None,
-) -> ConstrainedAttempt:
-    """Dispatch one replacement without mixing proposal-specific mechanics."""
-    if config.proposal_scheme in ("fixed_morph", "adaptive_morph"):
-        return draw_constrained(
-            evaluator=evaluator,
-            proposal_morph=proposal_morph,
-            threshold=threshold,
-            threshold_tie_breaker=threshold_tie_breaker,
-            tie_policy=config.tie_policy,
-            rng=rng,
-            batch_size=config.proposal_batch_size,
-            max_proposals=config.max_proposals_per_replacement,
-            max_likelihood_calls=config.max_likelihood_calls,
-            deadline=deadline,
-        )
-    if config.proposal_scheme in ("s-rwalk", "mor-rwalk"):
-        if srwalk_sampler is None:
-            raise RuntimeError("s-rwalk controller is not initialized")
-        return draw_srwalk_constrained(
-            evaluator=evaluator,
-            live_theta=live_theta,
-            live_log_likelihood=live_log_likelihood,
-            live_log_prior=live_log_prior,
-            live_log_q0=live_log_q0,
-            live_log_psi0=live_log_psi0,
-            live_tie_breakers=live_tie_breakers,
-            worst=worst,
-            threshold=threshold,
-            threshold_tie_breaker=threshold_tie_breaker,
-            tie_policy=config.tie_policy,
-            sampler=srwalk_sampler,
-            rng=rng,
-            max_proposals=config.max_proposals_per_replacement,
-            max_likelihood_calls=config.max_likelihood_calls,
-            deadline=deadline,
-            proposal_factor=srwalk_factor,
-        )
-    if config.proposal_scheme == "en-rwalk":
-        return draw_ensemble_rwalk_constrained(
-            evaluator=evaluator,
-            live_theta=live_theta,
-            live_log_likelihood=live_log_likelihood,
-            live_log_prior=live_log_prior,
-            live_log_q0=live_log_q0,
-            live_log_psi0=live_log_psi0,
-            live_tie_breakers=live_tie_breakers,
-            worst=worst,
-            threshold=threshold,
-            threshold_tie_breaker=threshold_tie_breaker,
-            tie_policy=config.tie_policy,
-            settings=config.ensemble_rwalk_settings,
-            rng=rng,
-            max_proposals=config.max_proposals_per_replacement,
-            max_likelihood_calls=config.max_likelihood_calls,
-            deadline=deadline,
-        )
-    raise RuntimeError(f"unsupported proposal scheme: {config.proposal_scheme!r}")
-
-
-def _evaluation_counts(evaluator: BatchEvaluator) -> EvaluationCounts:
-    return EvaluationCounts.from_evaluator(evaluator)
-
-
-def _evaluation_delta(
-    before: EvaluationCounts,
-    after: EvaluationCounts,
-) -> EvaluationCounts:
-    return EvaluationCounts(
-        likelihood_calls=after.likelihood_calls - before.likelihood_calls,
-        prior_calls=after.prior_calls - before.prior_calls,
-        outside_prior=after.outside_prior - before.outside_prior,
-        zero_likelihood=after.zero_likelihood - before.zero_likelihood,
-        likelihood_seconds=after.likelihood_seconds - before.likelihood_seconds,
-        prior_seconds=after.prior_seconds - before.prior_seconds,
-        q0_seconds=after.q0_seconds - before.q0_seconds,
-    )
-
-
-def _add_evaluation_counts(
-    evaluator: BatchEvaluator,
-    counts: EvaluationCounts,
-) -> None:
-    evaluator.n_likelihood_calls += counts.likelihood_calls
-    evaluator.n_prior_calls += counts.prior_calls
-    evaluator.outside_prior += counts.outside_prior
-    evaluator.zero_likelihood += counts.zero_likelihood
-    evaluator.likelihood_seconds += counts.likelihood_seconds
-    evaluator.prior_seconds += counts.prior_seconds
-    evaluator.q0_seconds += counts.q0_seconds
-
-
-def _worker_model(model: Any, *, n_workers: int) -> Any:
-    """Disable an existing fine-grained pool map inside replacement workers."""
-    if (
-        n_workers > 1
-        and isinstance(model, CallableModel)
-        and model.scalar_likelihood_map is not None
-    ):
-        return replace(model, scalar_likelihood_map=None)
-    return model
-
-
-def _fixed_job_call_requirement(
-    *,
-    config: NISMOConfig,
-    srwalk_sampler: SRWalkSampler | None,
-) -> int | None:
-    """Return the worst-case per-job likelihood reservation when fixed."""
-    if config.proposal_scheme in ("s-rwalk", "mor-rwalk"):
-        if srwalk_sampler is None:  # pragma: no cover - run initializes it
-            raise RuntimeError("s-rwalk controller is not initialized")
-        return srwalk_sampler.n_steps
-    if config.proposal_scheme == "en-rwalk":
-        settings = config.ensemble_rwalk_settings
-        return settings.n_walkers * settings.n_sweeps
-    return None
-
-
-def _commit_replacement(
-    *,
-    worst: int,
-    point: EvaluatedPoint,
-    live_theta: NDArray[np.float64],
-    live_log_likelihood: NDArray[np.float64],
-    live_log_prior: NDArray[np.float64],
-    live_log_q0: NDArray[np.float64],
-    live_log_psi0: NDArray[np.float64],
-    live_tie_breakers: NDArray[np.float64],
-) -> None:
-    """Commit exactly one coordinator-owned live-point replacement."""
-    live_theta[worst] = point.theta
-    live_log_likelihood[worst] = point.log_likelihood
-    live_log_prior[worst] = point.log_prior
-    live_log_q0[worst] = point.log_q0
-    live_log_psi0[worst] = point.log_psi0
-    live_tie_breakers[worst] = point.tie_breaker
-
-
-class NISMOSampler:
-    """Fixed-importance sampler with selectable Morph proposal schemes.
-
-    Parameters
-    ----------
-    model
-        Batch model with a normalized ``log_prior``.
-    importance_morph
-        Fixed normalized importance distribution. NISMO normally uses
-        :class:`~nismo.MorphProposal`.
-    proposal_scheme
-        ``"fixed_morph"`` draws from the importance Morph.
-        ``"adaptive_morph"`` periodically refits a separate proposal Morph.
-        ``"mor-rwalk"`` starts from one pre-evaluated Morph pool and switches
-        permanently to ``s-rwalk`` when that pool cannot satisfy the current
-        constraint.
-        ``"s-rwalk"`` and ``"en-rwalk"`` apply constrained Metropolis kernels
-        invariant under the fixed importance density.
-    proposal_update_interval
-        Completed iterations between adaptive proposal refits.
-    beta
-        Power-tempering exponent for the fixed importance density. ``1`` is
-        the existing NISMO behavior; ``0 < beta < 1`` diffuses ``q0`` for
-        ``mor-rwalk`` and ``s-rwalk``.
-    beta_mc_samples
-        Direct-Monte-Carlo candidates used to estimate ``z_beta`` and build
-        the initial power-tempered pool.
-    n_live
-        Static live-point count, at least two.
-    rng
-        Explicit generator or integer seed. A supplied generator is consumed
-        in place.
-    proposal_batch_size
-        Independent proposal points evaluated per constrained-rejection batch.
-    tie_policy
-        ``"strict"`` or lexicographic ``"randomized_plateau"``.
-    srwalk_settings
-        Optional immutable Gaussian-covariance random-walk settings.
-    mor_rwalk_settings
-        Required Morph-pool settings for ``proposal_scheme="mor-rwalk"``.
-    ensemble_rwalk_settings
-        Optional immutable ensemble random-walk settings.
-    n_workers
-        Complete-replacement worker count. The default of one preserves
-        serial execution.
-    queue_size
-        FIFO replacement-prefetch depth. ``None`` resolves to ``n_workers``.
-    parallel
-        Legacy complete-replacement settings object. Prefer ``n_workers`` and
-        ``queue_size``; do not combine the two forms.
-    output_path
-        Optional directory where each completed or partial run automatically
-        saves weighted samples, history, diagnostics, and diagnostic plots.
+    move_weights selects DE/stretch/rwalk per proposal in local walks.
+    Omission retains DE-only behavior. walk_n_steps and
+    walk_min_accepted are move-neutral aliases for the corresponding de_*
+    arguments; specify only one spelling. The budget and minimum count all
+    moves. stretch_scale > 1 sets the stretch range [1/a, a] (default 1.5).
+    rwalk uses diagonal survivor spread and adapts its scale between walks.
+    move_adapt optionally shifts weight between DE and rwalk using accepted
+    standardized movement per proposal from completed walks.
+    DE/stretch mixtures require nlive >= 4. Pure stretch needs a full-span partner bank
+    excluding the start (nlive >= ndim + 3).
+    DE adaptation uses DE acceptance for gamma and overall acceptance for
+    walk length; stretch scale remains fixed, including on retries.
     """
 
     def __init__(
         self,
         *,
         model: Model,
-        importance_morph: Proposal,
-        proposal_scheme: ProposalScheme = "fixed_morph",
-        proposal_update_interval: int = 25,
+        importance: Proposal,
+        nlive: int = 500,
+        seed: Optional[int] = None,
         beta: float = 1.0,
-        beta_mc_samples: int = 100_000,
-        n_live: int,
-        rng: int | np.random.Generator,
-        proposal_batch_size: int = 64,
-        tie_policy: TiePolicy = "strict",
-        srwalk_settings: SRWalkSettings | None = None,
-        mor_rwalk_settings: MORWalkSettings | None = None,
-        ensemble_rwalk_settings: EnsembleRWalkSettings | None = None,
-        n_workers: int = 1,
-        queue_size: int | None = None,
-        parallel: ParallelSettings | None = None,
-        output_path: str | os.PathLike[str] | None = None,
+        de_n_steps: Optional[int] = None,
+        de_min_accepted: Optional[int] = None,
+        de_gamma: Optional[float] = None,
+        de_jitter: float = 1e-6,
+        de_adapt: bool = False,
+        de_target_acceptance: float = 0.2,
+        de_max_steps: Optional[int] = None,
+        de_retries: int = 3,
+        move_weights: Optional[Union[dict[str, float], MoveWeights]] = None,
+        stretch_scale: float = 1.5,
+        rwalk_scale: float = 1.0,
+        rwalk_adapt: bool = True,
+        rwalk_target_acceptance: float = 0.25,
+        move_adapt: bool = False,
+        morph_phase: bool = False,
+        morph_batch_size: int = 1000,
+        morph_likelihood_map: Optional[
+            Callable[[Iterable[np.ndarray]], Iterable[float]]
+        ] = None,
+        walk_n_steps: Optional[int] = None,
+        walk_min_accepted: Optional[int] = None,
     ) -> None:
-        if model.ndim != importance_morph.ndim:
+        _positive_integer(nlive, "nlive")
+        if nlive < 3:
+            raise ValueError("constrained walks require nlive >= 3")
+        self._move_weights = MoveWeights.resolve(move_weights)
+        if not isinstance(move_adapt, bool):
+            raise TypeError("move_adapt must be a bool")
+        self._move_weight_controller = (
+            AdaptiveMoveWeights(self._move_weights) if move_adapt else None
+        )
+        self._stretch_scale = validate_stretch_scale(stretch_scale)
+        if not isinstance(rwalk_adapt, bool):
+            raise TypeError("rwalk_adapt must be a bool")
+        rwalk_controller = AdaptiveRWalk(rwalk_scale, rwalk_target_acceptance)
+        self._rwalk = (
+            rwalk_controller if self._move_weights.rwalk and rwalk_adapt else None
+        )
+        self._rwalk_scale = rwalk_controller.initial
+        self._rwalk_target_acceptance = rwalk_controller.target_acceptance
+        if not isinstance(morph_phase, bool):
+            raise TypeError("morph_phase must be a bool")
+        if isinstance(morph_batch_size, np.bool_):  # type: ignore[unreachable]  # Validate untyped callers.
+            raise ValueError("morph_batch_size must be a positive integer")
+        _positive_integer(morph_batch_size, "morph_batch_size")
+        if morph_phase and morph_batch_size < nlive:
             raise ValueError(
-                f"model ndim {model.ndim} does not match importance Morph ndim "
-                f"{importance_morph.ndim}"
+                "morph_batch_size must be >= nlive when morph_phase is enabled"
             )
-        if proposal_scheme == "adaptive_morph" and not isinstance(
-            importance_morph, RefittableProposal
+        if morph_likelihood_map is not None:
+            if not callable(morph_likelihood_map):
+                raise TypeError("morph_likelihood_map must be callable")
+            if not morph_phase:
+                raise ValueError("morph_likelihood_map requires morph_phase")
+        self._morph_phase_enabled = morph_phase
+        self._morph_batch_size = int(morph_batch_size)
+        self._morph_likelihood_map = morph_likelihood_map
+        self._morph_pool: Optional[MorphPool] = None
+        self._morph_likelihood_calls = 0
+        self._morph_switch_iteration: Optional[int] = None
+        if self._move_weights.de and self._move_weights.stretch and nlive < 4:
+            raise ValueError("DE/stretch requires nlive >= 4")
+        if (
+            self._move_weights.stretch
+            and not self._move_weights.de
+            and not self._move_weights.rwalk
+            and nlive < model.ndim + 3
         ):
-            raise TypeError(
-                "adaptive_morph requires an importance Morph with a refit method"
-            )
-        self._morph_fit_seconds = 0.0
+            raise ValueError("stretch-only requires nlive >= ndim + 3")
+        if walk_n_steps is not None:
+            if de_n_steps is not None:
+                raise ValueError("specify only one of walk_n_steps and de_n_steps")
+            de_n_steps = walk_n_steps
+        if walk_min_accepted is not None:
+            if de_min_accepted is not None:
+                raise ValueError(
+                    "specify only one of walk_min_accepted and de_min_accepted"
+                )
+            de_min_accepted = walk_min_accepted
+        self._move_history: list[dict] = []
+        if seed is not None and (
+            isinstance(seed, bool)
+            or not isinstance(seed, (int, np.integer))
+            or seed < 0
+        ):
+            raise ValueError("seed must be a nonnegative integer or None")
+        names = getattr(importance, "parameter_names", model.parameter_names)
+        if tuple(names) != model.parameter_names:
+            raise ValueError("importance parameter names/order must match the model")
+        self._de_requested = DESettings(
+            n_steps=de_n_steps,
+            min_accepted=de_min_accepted,
+            gamma=de_gamma,
+            jitter=de_jitter,
+        )
+        if not isinstance(de_adapt, bool):
+            raise TypeError("de_adapt must be a bool")
+        self._de = self._de_requested.resolve(model.ndim)
+        assert self._de.n_steps is not None and self._de.min_accepted is not None
+        assert self._de.gamma is not None
+        controller = AdaptiveDE(
+            self._de,
+            target_acceptance=de_target_acceptance,
+            max_steps=10 * self._de.n_steps if de_max_steps is None else de_max_steps,
+            target_moves=max(20, 2 * model.ndim, self._de.min_accepted),
+        )
+        if (
+            isinstance(de_retries, bool)
+            or not isinstance(de_retries, (int, np.integer))
+            or de_retries < 0
+        ):
+            raise ValueError("de_retries must be a nonnegative integer")
+        self._de_retries = int(de_retries)
+        self._de_max_steps = controller.max_steps
+        self._de_recovery_history: list[dict] = []
+        self._de_controller = controller if de_adapt else None
+        self._de_adaptation_metadata = dict(
+            enabled=de_adapt,
+            target_acceptance=controller.target_acceptance,
+            extend_until_min_accepted=False,
+            stopping_rule="fixed_length",
+            max_steps=controller.max_steps,
+            target_moves=controller.target_moves,
+            gamma_bounds=[0.05 * self._de.gamma, 2 * self._de.gamma],
+        )
+        self.evaluate = Evaluator(model, importance, beta=beta)
         self.model = model
-        self.importance_morph = importance_morph
-        self.proposal_morph = importance_morph
-        self.adaptive_proposal_controller: AdaptiveMorphController | None = None
-        self.proposal_scheme = proposal_scheme
-        self.proposal_update_interval = proposal_update_interval
-        self.beta = beta
-        self.beta_mc_samples = beta_mc_samples
-        self.n_live = n_live
-        self.rng = _as_generator(rng)
-        self.proposal_batch_size = proposal_batch_size
-        self.tie_policy = tie_policy
-        self.srwalk_settings = (
-            SRWalkSettings() if srwalk_settings is None else srwalk_settings
+        self.importance = importance
+        self.nlive = int(nlive)
+        self.seed = None if seed is None else int(seed)
+        self.rng = np.random.default_rng(self.seed)
+        self._started = False
+
+    def _evaluate_draws(self, samples, *, progress, batch):
+        total = len(samples)
+        progress.update_initialization(evaluated=0, total=total, batch=batch)
+        evaluations = (
+            self.evaluate.evaluate_batch(samples, self._morph_likelihood_map)
+            if batch == "morph" and self._morph_likelihood_map is not None
+            else map(self.evaluate, samples)
         )
-        self.mor_rwalk_settings = mor_rwalk_settings
-        self.ensemble_rwalk_settings = (
-            EnsembleRWalkSettings()
-            if ensemble_rwalk_settings is None
-            else ensemble_rwalk_settings
-        )
-        if parallel is not None and (n_workers != 1 or queue_size is not None):
-            raise ConfigurationError(
-                "parallel cannot be combined with n_workers or queue_size"
+        points = []
+        for point in evaluations:
+            points.append(point)
+            progress.update_initialization(
+                evaluated=len(points), total=total, batch=batch
             )
-        resolved_parallel = (
-            ParallelSettings(n_workers=n_workers, queue_size=queue_size)
-            if parallel is None
-            else parallel
+        return points
+
+    def _replace_zero(self, discarded):
+        """Independent rejection clears the initial zero-density plateau."""
+        prior_before = self.evaluate.n_prior_calls
+        rejected_before = self.evaluate.n_prior_rejected
+        likelihood_before = self.evaluate.n_likelihood_calls
+        point = draw_constrained_rejection(
+            threshold=-np.inf, evaluate=self.evaluate, rng=self.rng
         )
-        NISMOConfig(
-            n_live=n_live,
-            proposal_batch_size=proposal_batch_size,
-            proposal_scheme=proposal_scheme,
-            proposal_update_interval=proposal_update_interval,
-            beta=beta,
-            beta_mc_samples=beta_mc_samples,
-            tie_policy=tie_policy,
-            srwalk_settings=self.srwalk_settings,
-            mor_rwalk_settings=self.mor_rwalk_settings,
-            ensemble_rwalk_settings=self.ensemble_rwalk_settings,
-            parallel=resolved_parallel,
+        return Replacement(
+            point=point,
+            start_index=-1,
+            start_theta=discarded.theta,
+            n_proposed=self.evaluate.n_prior_calls - prior_before,
+            n_prior_rejected=self.evaluate.n_prior_rejected - rejected_before,
+            n_constraint_passed=1,
+            n_mh_accepted=0,
+            squared_displacement=float(np.sum((point.theta - discarded.theta) ** 2)),
+            standardized_squared_displacement=0.0,
+            likelihood_calls=self.evaluate.n_likelihood_calls - likelihood_before,
         )
-        self.parallel = resolved_parallel
-        self.n_workers = resolved_parallel.n_workers
-        self.queue_size = resolved_parallel.queue_size
-        self.output_path = normalize_output_path(output_path)
-        if proposal_scheme in ("s-rwalk", "mor-rwalk"):
-            SRWalkSampler(settings=self.srwalk_settings, ndim=model.ndim)
 
-    @property
-    def citations(self) -> list[tuple[str, str]]:
-        """Return citations declared by the configured sampling method."""
-        if self.proposal_scheme in ("s-rwalk", "mor-rwalk"):
-            return list(RWALK_CITATIONS)
-        return []
+    def _draw_replacement(self, live, worst, iteration):
+        """Use cached rejection proposals before local walks, including at zero."""
+        discarded = live[worst]
+        pool = self._morph_pool
+        consumed = prior_rejected = 0
+        point = None
+        if pool is not None and self._morph_switch_iteration is None:
+            before, prior_before = pool.consumed, pool.prior_rejected
+            point = pool.draw(discarded.log_psi)
+            consumed = pool.consumed - before
+            prior_rejected = pool.prior_rejected - prior_before
+            if point is None:
+                self._morph_switch_iteration = iteration
+        if point is not None:
+            source = "morph_phase"
+            replacement = Replacement(
+                point=point,
+                start_index=-1,
+                start_theta=discarded.theta,
+                n_proposed=consumed,
+                n_prior_rejected=prior_rejected,
+                n_constraint_passed=1,
+                n_mh_accepted=0,
+                squared_displacement=float(
+                    np.sum((point.theta - discarded.theta) ** 2)
+                ),
+                standardized_squared_displacement=0.0,
+                likelihood_calls=0,
+            )
+        else:
+            source = "zero_rejection" if discarded.log_psi == -np.inf else "walk"
+            try:
+                replacement = (
+                    self._replace_zero(discarded)
+                    if source == "zero_rejection"
+                    else self._draw_de(live, worst, iteration)
+                )
+            except ConstrainedSamplingError as error:
+                if consumed and error.replacement is not None:
+                    error.replacement = replace(
+                        error.replacement,
+                        n_proposed=error.replacement.n_proposed + consumed,
+                        n_prior_rejected=(
+                            error.replacement.n_prior_rejected + prior_rejected
+                        ),
+                    )
+                raise
+            # Include unsuccessful cached proposals consumed before the fallback.
+            replacement = replace(
+                replacement,
+                n_proposed=replacement.n_proposed + consumed,
+                n_prior_rejected=replacement.n_prior_rejected + prior_rejected,
+            )
+        if source != "zero_rejection" or self._morph_phase_enabled:
+            self._move_history.append(
+                dict(
+                    iteration=iteration,
+                    source=source,
+                    morph_proposed=consumed,
+                    morph_accepted=int(point is not None),
+                    moves=replacement.move_stats,
+                )
+            )
+        return replacement
 
-    @classmethod
-    def from_posterior_samples(
-        cls,
-        *,
-        model: Model,
-        posterior_samples: NDArray[np.float64],
-        morph_config: Mapping[str, Any],
-        n_live: int,
-        rng: int | np.random.Generator,
-        proposal_batch_size: int = 64,
-        proposal_scheme: ProposalScheme = "fixed_morph",
-        proposal_update_interval: int = 25,
-        beta: float = 1.0,
-        beta_mc_samples: int = 100_000,
-        tie_policy: TiePolicy = "strict",
-        srwalk_settings: SRWalkSettings | None = None,
-        mor_rwalk_settings: MORWalkSettings | None = None,
-        ensemble_rwalk_settings: EnsembleRWalkSettings | None = None,
-        n_workers: int = 1,
-        queue_size: int | None = None,
-        parallel: ParallelSettings | None = None,
-        output_path: str | os.PathLike[str] | None = None,
-    ) -> NISMOSampler:
-        """Fit MorphZ once and construct a sampler.
+    def _morph_metadata(self):
+        pool = self._morph_pool
+        return dict(
+            enabled=self._morph_phase_enabled,
+            batch_size=self._morph_batch_size,
+            selection="first_passing_random_order",
+            generated=pool.generated if pool is not None else 0,
+            initial_live=self.nlive if pool is not None else 0,
+            consumed=pool.consumed if pool is not None else 0,
+            accepted=pool.accepted if pool is not None else 0,
+            rejected=pool.consumed - pool.accepted if pool is not None else 0,
+            prior_rejected=pool.prior_rejected if pool is not None else 0,
+            unused=pool.unused if pool is not None else 0,
+            likelihood_calls=int(self._morph_likelihood_calls),
+            switch_iteration=self._morph_switch_iteration,
+        )
 
-        ``morph_config`` is passed as keyword arguments to
-        :meth:`MorphProposal.fit`.
+    def _draw_de(self, live, worst, iteration):
+        """Bounded recovery with full fixed-length walks and fresh live starts.
+
+        Selecting a successful retry can bias endpoints. Record this policy and
+        each attempt explicitly; de_retries=0 restores fail-fast behavior.
         """
-        fit_start = time.monotonic()
-        importance_morph = MorphProposal.fit(
-            posterior_samples,
-            param_names=model.parameter_names,
-            **dict(morph_config),
+        settings = (
+            self._de_controller.current if self._de_controller is not None else self._de
         )
-        sampler = cls(
-            model=model,
-            importance_morph=importance_morph,
-            n_live=n_live,
-            rng=rng,
-            proposal_batch_size=proposal_batch_size,
-            proposal_scheme=proposal_scheme,
-            proposal_update_interval=proposal_update_interval,
-            beta=beta,
-            beta_mc_samples=beta_mc_samples,
-            tie_policy=tie_policy,
-            srwalk_settings=srwalk_settings,
-            mor_rwalk_settings=mor_rwalk_settings,
-            ensemble_rwalk_settings=ensemble_rwalk_settings,
-            n_workers=n_workers,
-            queue_size=queue_size,
-            parallel=parallel,
-            output_path=output_path,
+        attempts = []
+        used_starts = set()
+        start_index = None
+        weights = (
+            self._move_weight_controller.current
+            if self._move_weight_controller is not None
+            else self._move_weights
         )
-        sampler._morph_fit_seconds = time.monotonic() - fit_start
-        return sampler
+        kernel = draw_constrained_de
+        move_arguments = {}
+        label = "DE"
+        rwalk_scale = (
+            self._rwalk.current if self._rwalk is not None else self._rwalk_scale
+        )
+        if weights.stretch or weights.rwalk:
+            kernel = draw_constrained_mixture
+            label = "/".join(
+                "DE" if name == "de" else name for name in weights.probabilities
+            )
+            move_arguments = dict(
+                move_weights=weights,
+                stretch_scale=self._stretch_scale,
+                rwalk_scale=rwalk_scale,
+            )
+        for attempt in range(self._de_retries + 1):
+            failure = None
+            try:
+                outcome = kernel(
+                    live=live,
+                    worst=worst,
+                    threshold=live[worst].log_psi,
+                    evaluate=self.evaluate,
+                    rng=self.rng,
+                    de=settings,
+                    start_index=start_index,
+                    **move_arguments,
+                )
+            except ConstrainedSamplingError as error:
+                # Structural/invalid-survivor errors cannot be fixed by retries.
+                if error.replacement is None:
+                    raise
+                failure = error
+                outcome = error.replacement
+            attempts.append(outcome)
+            used_starts.add(outcome.start_index)
+            self._de_recovery_history.append(
+                dict(
+                    iteration=iteration,
+                    attempt=attempt + 1,
+                    start_index=outcome.start_index,
+                    n_steps=settings.n_steps,
+                    gamma=settings.gamma,
+                    min_accepted=settings.min_accepted,
+                    weights=weights.probabilities,
+                    next_weights=weights.probabilities,
+                    **({"rwalk_scale": rwalk_scale} if weights.rwalk else {}),
+                    n_mh_accepted=outcome.n_mh_accepted,
+                    n_constraint_passed=outcome.n_constraint_passed,
+                    likelihood_calls=outcome.likelihood_calls,
+                    n_prior_rejected=outcome.n_prior_rejected,
+                    succeeded=failure is None,
+                    **(
+                        {"move_stats": outcome.move_stats}
+                        if weights.stretch or weights.rwalk
+                        else {}
+                    ),
+                )
+            )
+            if failure is None:
+                if self._rwalk is not None:
+                    self._rwalk.current = rwalk_scale
+                    self._rwalk.update(
+                        outcome.move_stats.get("rwalk", {}), iteration=iteration
+                    )
+                if self._de_controller is not None:
+                    # Tune from the actual successful walk, not pooled attempts.
+                    self._de_controller.current = settings
+                    adaptation_arguments = {}
+                    if weights.stretch or weights.rwalk:
+                        adaptation_arguments["de_counts"] = outcome.move_stats.get(
+                            "de", {}
+                        )
+                    self._de_controller.update(
+                        outcome, iteration=iteration, **adaptation_arguments
+                    )
+                if self._move_weight_controller is not None:
+                    self._move_weight_controller.update(
+                        outcome.move_stats, iteration=iteration
+                    )
+                    self._de_recovery_history[-1]["next_weights"] = (
+                        self._move_weight_controller.current.probabilities
+                    )
+                break
+            if attempt == self._de_retries:
+                aggregate = self._combine_attempts(attempts)
+                raise ConstrainedSamplingError(
+                    f"{label} recovery exhausted after {len(attempts)} attempts "
+                    f"({aggregate.n_proposed} total proposals). Last attempt: {failure}",
+                    replacement=aggregate,
+                ) from failure
+            choices = [
+                i for i in range(len(live)) if i != worst and i not in used_starts
+            ]
+            if not choices:
+                choices = [
+                    i
+                    for i in range(len(live))
+                    if i != worst and i != outcome.start_index
+                ]
+            start_index = int(self.rng.choice(choices))
+            assert self._de.gamma is not None
+            assert settings.gamma is not None and settings.n_steps is not None
+            settings = replace(
+                settings,
+                gamma=(
+                    max(0.05 * self._de.gamma, 0.5 * settings.gamma)
+                    if weights.de
+                    else settings.gamma
+                ),
+                n_steps=min(self._de_max_steps, 2 * settings.n_steps),
+            )
+            if self._rwalk is not None:
+                rwalk_scale = max(0.05 * self._rwalk_scale, 0.5 * rwalk_scale)
+                move_arguments["rwalk_scale"] = rwalk_scale
+        combined = self._combine_attempts(attempts)
+        return combined
+
+    @staticmethod
+    def _combine_attempts(attempts):
+        """Trace total work; endpoint and displacement describe the last walk."""
+        move_stats: dict[str, dict[str, float]] = {}
+        for attempt in attempts:
+            for name, counts in attempt.move_stats.items():
+                totals = move_stats.setdefault(name, {})
+                for key, value in counts.items():
+                    totals[key] = totals.get(key, 0) + value
+        return replace(
+            attempts[-1],
+            move_stats=move_stats,
+            **{
+                field: sum(getattr(attempt, field) for attempt in attempts)
+                for field in (
+                    "n_proposed",
+                    "n_prior_rejected",
+                    "n_constraint_passed",
+                    "n_mh_accepted",
+                    "likelihood_calls",
+                )
+            },
+        )
 
     def run(
         self,
         *,
-        dlogz: float | None = None,
-        stopping: StoppingPolicy | None = None,
-        max_iterations: int = 10_000,
-        max_proposals_per_replacement: int = 100_000,
-        max_likelihood_calls: int | None = None,
-        max_wall_time: float | None = None,
-        progress: ProgressOption = False,
-    ) -> NISMOResult:
-        """Run single-death NIS with the configured execution backend.
+        dlogz: float = 0.1,
+        max_iterations: int = 100_000,
+        print_progress: bool = True,
+    ) -> NISResult:
+        """Run until remaining_dlogz < dlogz, a flat live set, or the safety limit.
 
-        Scientific stopping is checked at every committed replacement. Hard
-        limits return a valid partial result; callback/model errors propagate
-        after all owned workers are cleaned up.
+        A numerically flat finite live set uses the remaining-live quadrature
+        directly (the exact-posterior limit needs no constrained transition).
+        This assumes a continuous pseudo-likelihood or a globally constant
+        remaining integrand. The initial zero-density plateau is handled explicitly;
+        other discrete/partial plateaus are unsupported;
+        ties at the minimum otherwise fail explicitly rather than biasing DE.
+
+        Initialization reports completed samples out of each batch total.
+        The update line then displays total logZ, remaining_logZ, H relative to q,
+        and the remaining dlogZ stopping estimate from cached point values.
+        Set print_progress=False for silent operation.
         """
-        with ExecutionService() as execution:
+        scalar = np.isscalar(dlogz)
+        if not scalar:
+            raise ValueError("dlogz must be finite and positive")
+        if not np.isfinite(dlogz) or dlogz <= 0:
+            raise ValueError("dlogz must be finite and positive")
+        _positive_integer(max_iterations, "max_iterations")
+        if self._started:
+            raise RuntimeError("sampler instances can only run once")
+        if not isinstance(print_progress, bool):
+            raise ValueError("print_progress must be a bool")
+        self._started = True
+        with RunProgress(print_progress) as progress:
             return self._run(
-                execution=execution,
+                dlogz=dlogz, max_iterations=max_iterations, progress=progress
+            )
+
+    def _run(self, *, dlogz, max_iterations, progress):
+        started = perf_counter()
+        validation, validation_diagnostics = validate_importance(
+            self.importance, self.rng
+        )
+        validation_points = self._evaluate_draws(
+            validation, progress=progress, batch="validation"
+        )
+        initial_points = self._evaluate_draws(
+            draw_importance(
+                self.importance,
+                self._morph_batch_size if self._morph_phase_enabled else self.nlive,
+                self.rng,
+            ),
+            progress=progress,
+            batch="morph" if self._morph_phase_enabled else "live",
+        )
+        if self._morph_phase_enabled:
+            self._morph_pool = MorphPool(initial_points, self.nlive, self.rng)
+            self._morph_likelihood_calls = sum(
+                point.log_prior != -np.inf for point in initial_points
+            )
+            live = list(self._morph_pool.live)
+        else:
+            live = initial_points
+        initial_logq = np.asarray(
+            self.importance.log_prob(np.stack([point.theta for point in live]))
+        )
+        support_leaks = sum(
+            point.log_prior == -np.inf
+            for point in [*validation_points, *initial_points]
+        )
+        initial_logpsi = np.array([point.log_psi for point in live])
+        trace = RunTrace(self.model.parameter_names)
+        dead: list[EvaluatedPoint] = []
+        reason = "max_iterations"
+        progress.update(
+            dead=dead, live=live, ncall=self.evaluate.n_likelihood_calls, dlogz=dlogz
+        )
+        for _ in range(max_iterations):
+            logpsi = np.array([point.log_psi for point in live])
+            if np.all(np.isneginf(logpsi)):
+                raise ValueError(
+                    "all live pseudo-likelihoods are zero; no posterior mass"
+                )
+            if np.all(np.isfinite(logpsi)):
+                tolerance = (
+                    32 * np.finfo(float).eps * max(1.0, float(np.max(abs(logpsi))))
+                )
+                if np.ptp(logpsi) <= tolerance:
+                    reason = "flat_log_psi"
+                    break
+            worst = int(np.argmin(logpsi))
+            discarded = live[worst]
+            if (
+                np.isfinite(discarded.log_psi)
+                and np.count_nonzero(logpsi == discarded.log_psi) > 1
+            ):
+                raise ConstrainedSamplingError(
+                    "every survivor must be finite and strictly above threshold"
+                )
+            replacement = self._draw_replacement(live, worst, len(dead) + 1)
+            if (
+                not np.isfinite(replacement.point.log_q)
+                or not np.isfinite(replacement.point.log_psi)
+                or replacement.point.log_psi <= discarded.log_psi
+            ):
+                raise ConstrainedSamplingError(
+                    "replacement violates strict log_psi constraint"
+                )
+            live[worst] = replacement.point
+            dead.append(discarded)
+            # Trace uses the shared deterministic volume/quadrature routines.
+            # Record only complete iterations, after restoring exactly nlive.
+            trace.record(dead=discarded, replacement=replacement, live=live)
+            progress.update(
+                dead=dead,
+                live=live,
+                ncall=self.evaluate.n_likelihood_calls,
                 dlogz=dlogz,
-                stopping=stopping,
-                max_iterations=max_iterations,
-                max_proposals_per_replacement=max_proposals_per_replacement,
-                max_likelihood_calls=max_likelihood_calls,
-                max_wall_time=max_wall_time,
-                progress=progress,
             )
-
-    def _run(
-        self,
-        *,
-        execution: ExecutionService,
-        dlogz: float | None = None,
-        stopping: StoppingPolicy | None = None,
-        max_iterations: int = 10_000,
-        max_proposals_per_replacement: int = 100_000,
-        max_likelihood_calls: int | None = None,
-        max_wall_time: float | None = None,
-        progress: ProgressOption = False,
-    ) -> NISMOResult:
-        """Run deterministic-shrinkage nested importance sampling.
-
-        Parameters
-        ----------
-        dlogz
-            Maximum estimated change in log evidence caused by adding the
-            current mean-live remaining-evidence estimate. When both ``dlogz``
-            and ``stopping`` are omitted, this defaults to ``1e-3``.
-        stopping
-            Optional multi-criterion scientific stopping policy. It cannot be
-            supplied together with ``dlogz``.
-        max_iterations
-            Hard limit on completed replacements.
-        max_proposals_per_replacement
-            Hard proposal limit for one constrained draw.
-        max_likelihood_calls
-            Optional run-wide likelihood-evaluation limit.
-        max_wall_time
-            Optional wall-time limit in seconds.
-        progress
-            ``False`` for silence, ``True`` for the standard tqdm live display,
-            or a callable receiving a progress mapping after every iteration.
-
-        Returns
-        -------
-        NISMOResult
-            A complete result. Hard limits yield ``success=False`` and preserve
-            the valid partial quadrature state.
-
-        Raises
-        ------
-        InvalidModelOutput
-            If model values are malformed, NaN, or positive infinity.
-        InvalidProposalOutput
-            If proposal samples or densities are malformed.
-        ProposalSupportError
-            If fixed ``q0`` is zero at a finite target-integrand point.
-        MissingOptionalDependency
-            If ``progress=True`` is requested without the optional tqdm
-            dependency.
-        """
-        config = NISMOConfig(
-            n_live=self.n_live,
-            dlogz=dlogz,
-            stopping=stopping,
-            proposal_batch_size=self.proposal_batch_size,
-            proposal_scheme=self.proposal_scheme,
-            proposal_update_interval=self.proposal_update_interval,
-            beta=self.beta,
-            beta_mc_samples=self.beta_mc_samples,
-            srwalk_settings=self.srwalk_settings,
-            mor_rwalk_settings=self.mor_rwalk_settings,
-            ensemble_rwalk_settings=self.ensemble_rwalk_settings,
-            parallel=self.parallel,
-            max_iterations=max_iterations,
-            max_proposals_per_replacement=max_proposals_per_replacement,
-            max_likelihood_calls=max_likelihood_calls,
-            max_wall_time=max_wall_time,
-            tie_policy=self.tie_policy,
-        )
-        if self.output_path is not None:
-            prepare_output_directory(self.output_path)
-        stopping_policy = config.stopping
-        if stopping_policy is None:  # pragma: no cover - config always resolves it
-            raise RuntimeError("NISMOConfig did not resolve a stopping policy")
-        progress_reporter = create_progress_reporter(
-            progress,
-            max_iterations=config.max_iterations,
-            n_live=config.n_live,
-        )
-        start = time.monotonic()
-        deadline = None if max_wall_time is None else start + max_wall_time
-        initial_state = copy.deepcopy(self.rng.bit_generator.state)
-        self.proposal_morph = self.importance_morph
-        self.adaptive_proposal_controller = None
-        srwalk_sampler = (
-            SRWalkSampler(
-                settings=config.srwalk_settings,
-                ndim=self.model.ndim,
-                step_limit=config.max_proposals_per_replacement,
-            )
-            if config.proposal_scheme in ("s-rwalk", "mor-rwalk")
-            else None
-        )
-        if config.proposal_scheme == "adaptive_morph":
-            # Constructor validation establishes this runtime protocol.
-            if not isinstance(self.importance_morph, RefittableProposal):
-                raise RuntimeError("adaptive importance Morph lost its refit contract")
-            self.adaptive_proposal_controller = AdaptiveMorphController(
-                importance_morph=self.importance_morph,
-                update_interval=config.proposal_update_interval,
-            )
-
-        morph_pool: _MorphReplacementPool | None = None
-        beta_diagnostics: BetaTemperingDiagnostics
-        execution.add_time("morph_fit", self._morph_fit_seconds)
-        execution.start(
-            ReplacementWorkerContext(
-                config=config,
-                model=_worker_model(self.model, n_workers=config.parallel.n_workers),
-                importance_morph=self.importance_morph,
-            )
-        )
-        prepared_log_q0 = None
-        initialization_start = time.monotonic()
-        try:
-            prepared_theta: NDArray[np.float64] | None = None
-            if config.proposal_scheme == "mor-rwalk":
-                settings = config.mor_rwalk_settings
-                if settings is None:  # pragma: no cover - config validates this
-                    raise RuntimeError("mor-rwalk settings were not resolved")
-                prepared_theta, prepared_log_q0, beta_diagnostics = (
-                    prepare_power_tempered_pool(
-                        self.importance_morph,
-                        beta=config.beta,
-                        pool_size=settings.n_proposals,
-                        n_mc_samples=config.beta_mc_samples,
-                        rng=self.rng,
-                        density_evaluator=execution.density,
-                        phase_seconds=execution.phases,
-                    )
-                )
-            elif config.beta < 1.0:
-                prepared_theta, prepared_log_q0, beta_diagnostics = (
-                    prepare_power_tempered_pool(
-                        self.importance_morph,
-                        beta=config.beta,
-                        pool_size=self.n_live,
-                        n_mc_samples=config.beta_mc_samples,
-                        rng=self.rng,
-                        density_evaluator=execution.density,
-                        phase_seconds=execution.phases,
-                    )
-                )
-            else:
-                beta_diagnostics = exact_beta_diagnostics(pool_size=self.n_live)
-
-            execution.add_time(
-                "proposal_and_beta", time.monotonic() - initialization_start
-            )
-            initialization_start = time.monotonic()
-            evaluator = BatchEvaluator(
-                self.model,
-                self.importance_morph,
-                beta=config.beta,
-                log_z_beta=beta_diagnostics.log_z_beta,
-                profile=(
-                    config.proposal_scheme in ("s-rwalk", "mor-rwalk")
-                    and config.srwalk_settings.profile
-                ),
-            )
-            if config.proposal_scheme == "mor-rwalk":
-                settings = config.mor_rwalk_settings
-                if settings is None:  # pragma: no cover - config validates this
-                    raise RuntimeError("mor-rwalk settings were not resolved")
-                pool_size = settings.n_proposals
-                if prepared_theta is None:  # pragma: no cover - prepared above
-                    raise RuntimeError("mor-rwalk tempered pool was not prepared")
-                all_theta = prepared_theta
-                initial = execution.evaluate(evaluator, all_theta, prepared_log_q0)
-                all_tie_breakers = self.rng.random(pool_size)
-                randomized_indices = np.asarray(
-                    self.rng.permutation(pool_size),
-                    dtype=np.int64,
-                )
-                live_indices = randomized_indices[: self.n_live]
-                replacement_indices = randomized_indices[self.n_live :]
-                live_theta = np.array(initial.theta[live_indices], copy=True)
-                live_log_likelihood = np.array(
-                    initial.log_likelihood[live_indices],
-                    copy=True,
-                )
-                live_log_prior = np.array(
-                    initial.log_prior[live_indices],
-                    copy=True,
-                )
-                live_log_q0 = np.array(initial.log_q0[live_indices], copy=True)
-                live_log_psi0 = np.array(initial.log_psi0[live_indices], copy=True)
-                live_tie_breakers = np.array(
-                    all_tie_breakers[live_indices],
-                    copy=True,
-                )
-                morph_pool = _MorphReplacementPool(
-                    evaluated=initial,
-                    indices=replacement_indices,
-                    tie_breakers=all_tie_breakers,
-                )
-            else:
-                if prepared_theta is None:
-                    proposal_started = time.monotonic()
-                    live_theta = np.array(
-                        validate_proposal_sample(
-                            self.importance_morph.sample(self.n_live, self.rng),
-                            n=self.n_live,
-                            ndim=self.model.ndim,
-                        ),
-                        copy=True,
-                    )
-                    execution.add_time(
-                        "proposal_generation", time.monotonic() - proposal_started
-                    )
-                else:
-                    live_theta = prepared_theta
-                initial = execution.evaluate(evaluator, live_theta, prepared_log_q0)
-                live_log_likelihood = np.array(initial.log_likelihood, copy=True)
-                live_log_prior = np.array(initial.log_prior, copy=True)
-                live_log_q0 = np.array(initial.log_q0, copy=True)
-                live_log_psi0 = np.array(initial.log_psi0, copy=True)
-                live_tie_breakers = self.rng.random(self.n_live)
-        except BaseException:
-            progress_reporter.close("error")
-            raise
-        execution.add_time(
-            "initial_evaluation", time.monotonic() - initialization_start
-        )
-        morph_eval_seconds = time.monotonic() - initialization_start
-        morph_refills = 0
-        morph_accepts = 0
-        morph_trials = 0
-        assess_refill = False
-        pilot_seconds = 0.0
-        srwalk_geometry = (
-            SRWalkGeometry(live_theta, settings=config.srwalk_settings)
-            if config.proposal_scheme in ("s-rwalk", "mor-rwalk")
-            else None
-        )
-
-        dead_points: list[NDArray[np.float64]] = []
-        dead_log_likelihood: list[float] = []
-        dead_log_prior: list[float] = []
-        dead_log_q0: list[float] = []
-        dead_log_psi0: list[float] = []
-        dead_tie_breakers: list[float] = []
-        dead_log_x: list[float] = []
-        dead_log_delta_x: list[float] = []
-        dead_log_weights: list[float] = []
-
-        history_logz_dead: list[float] = []
-        history_logz_live: list[float] = []
-        history_logz_total: list[float] = []
-        history_information: list[float] = []
-        history_logzerr: list[float] = []
-        history_remaining_fraction: list[float] = []
-        history_remaining_dlogz: list[float] = []
-        history_live_ess: list[float] = []
-        history_live_mean_rse: list[float] = []
-        history_live_logz_error: list[float] = []
-        history_logz_stability: list[float] = []
-        history_stopping_streak: list[int] = []
-        history_live_min: list[float] = []
-        history_live_median: list[float] = []
-        history_live_max: list[float] = []
-        history_proposals: list[int] = []
-        history_likelihood_calls: list[int] = []
-        history_acceptance: list[float] = []
-        history_mh_acceptance: list[float] = []
-        history_constraint_pass: list[float] = []
-        history_mcmc_accepted: list[int] = []
-        history_mcmc_moved: list[int] = []
-        history_mcmc_completed: list[int] = []
-        history_elapsed: list[float] = []
-        history_proposal_revision: list[int] = []
-        history_proposal_update_attempts: list[int] = []
-        history_proposal_update_failures: list[int] = []
-        ensemble_move_proposed: list[tuple[int, ...]] = []
-        ensemble_move_valid: list[tuple[int, ...]] = []
-        ensemble_move_accepted: list[tuple[int, ...]] = []
-        ensemble_move_moved: list[tuple[int, ...]] = []
-
-        niter = 0
-        n_proposals = 0 if morph_pool is None else morph_pool.remaining
-        logz_dead = -np.inf
-        dead_log_psi_mean = 0.0
-        stopping_streak = 0
-        termination_reason = ""
-        queue = ReplacementQueue()
-        queue_accounting = QueueAccounting()
-        compatibility_mode = (
-            config.parallel.backend == "compatibility"
-            and config.parallel.n_workers == 1
-            and config.parallel.queue_size == 1
-        )
-        worker_pool = execution.pool
-        pending = OrderedTasks(execution, int(config.parallel.queue_size or 1))
-        rolling = config.parallel.scheduler == "rolling"
-
-        def close_worker_pool(*, terminate: bool) -> None:
-            execution.close(terminate=terminate)
-
-        next_job_id = 0
-        tuning_revision = 0
-        epoch_results: list[ReplacementResult] = []
-        srwalk_queue_setup_seconds = 0.0
-        srwalk_worker_dispatch_seconds = 0.0
-        srwalk_attempt_factorization_seconds = 0.0
-        srwalk_proposal_seconds = 0.0
-        srwalk_total_squared_displacement = 0.0
-        srwalk_completed_walks = 0
-        initial_likelihood_seconds = evaluator.likelihood_seconds
-        initial_prior_seconds = evaluator.prior_seconds
-        initial_q0_seconds = evaluator.q0_seconds
-
-        def record_srwalk_attempt(attempt: ConstrainedAttempt) -> None:
-            nonlocal srwalk_attempt_factorization_seconds
-            nonlocal srwalk_proposal_seconds
-            nonlocal srwalk_total_squared_displacement
-            nonlocal srwalk_completed_walks
-            if not config.srwalk_settings.profile:
-                return
-            srwalk_attempt_factorization_seconds += attempt.srwalk_factorization_seconds
-            srwalk_proposal_seconds += attempt.srwalk_proposal_seconds
-            if attempt.n_completed > 0 and (
-                attempt.draw is not None or attempt.reason == "srwalk_stalled"
-            ):
-                srwalk_completed_walks += 1
-                srwalk_total_squared_displacement += attempt.srwalk_squared_displacement
-
-        def active_proposal_revision() -> int:
-            if self.adaptive_proposal_controller is None:
-                return 0
-            return self.adaptive_proposal_controller.revision
-
-        def finish_proposal_epoch() -> None:
-            nonlocal epoch_results, tuning_revision
-            if not epoch_results:
-                return
-            if srwalk_sampler is not None:
-                completed_srwalk = tuple(
-                    (
-                        result.attempt.n_accepted,
-                        srwalk_sampler.scale
-                        if rolling
-                        else float(result.proposal_scale),
-                        result.attempt.n_completed,
-                    )
-                    for result in epoch_results
-                    if result.attempt.n_completed > 0
-                    and (
-                        result.attempt.draw is not None
-                        or result.attempt.reason == "srwalk_stalled"
-                    )
-                    and result.proposal_scale is not None
-                )
-                srwalk_sampler.record_completed_epoch(completed_srwalk)
-                if completed_srwalk:
-                    tuning_revision += 1
-            epoch_results = []
-
-        def account_result(result: ReplacementResult) -> None:
-            nonlocal n_proposals
-            queue_accounting.queue_jobs_completed += 1
-            queue_accounting.prefetch_likelihood_calls += result.counts.likelihood_calls
-            if result.attempt.draw is None:
-                queue_accounting.queue_candidates_failed += 1
-            _add_evaluation_counts(evaluator, result.counts)
-            n_proposals += result.attempt.n_proposed
-            record_srwalk_attempt(result.attempt)
-            execution.record(result, niter)
-
-        def receive_pending() -> None:
-            for result in pending.receive():
-                account_result(result)
-            received = []
-            while pending.buffer:
-                received.append(pending.pop())
-            queue.extend(received)
-
-        def refill_queue(
-            *,
-            worst: int,
-            threshold: float,
-            threshold_tie: float,
-        ) -> str | None:
-            nonlocal epoch_results, next_job_id, n_proposals
-            nonlocal srwalk_queue_setup_seconds
-            nonlocal srwalk_worker_dispatch_seconds
-            queue_size = config.parallel.queue_size
-            if queue_size is None:  # pragma: no cover - post-init resolves it
-                raise RuntimeError("parallel queue_size was not resolved")
-            capacity = min(
-                queue_size - len(queue) - len(pending),
-                config.max_iterations - niter - len(queue) - len(pending),
-            )
-            if assess_refill and pilot_seconds == 0:
-                capacity = min(capacity, 1)
-            if self.adaptive_proposal_controller is not None:
-                until_refit = config.proposal_update_interval - (
-                    niter % config.proposal_update_interval
-                )
-                capacity = min(capacity, until_refit)
-            if capacity <= 0:
-                return None if len(queue) + len(pending) else "max_iterations"
-            if (
-                rolling
-                and capacity < config.parallel.chains_per_task
-                and len(queue) + len(pending)
-            ):
-                return None
-
-            reserved_calls = _fixed_job_call_requirement(
-                config=config,
-                srwalk_sampler=srwalk_sampler,
-            )
-            job_call_budget: int | None = None
-            if config.max_likelihood_calls is not None:
-                remaining = (
-                    config.max_likelihood_calls
-                    - evaluator.n_likelihood_calls
-                    - pending.reserved_calls
-                )
-                if remaining <= 0:
-                    return None if len(queue) + len(pending) else "max_likelihood_calls"
-                if reserved_calls is not None:
-                    if remaining < reserved_calls:
-                        return (
-                            None
-                            if len(queue) + len(pending)
-                            else "max_likelihood_calls"
-                        )
-                    capacity = min(capacity, remaining // reserved_calls)
-                    job_call_budget = reserved_calls
-                elif remaining >= config.max_proposals_per_replacement:
-                    capacity = min(
-                        capacity,
-                        remaining // config.max_proposals_per_replacement,
-                    )
-                    job_call_budget = config.max_proposals_per_replacement
-                else:
-                    capacity = 1
-                    job_call_budget = remaining
-            if capacity <= 0:
-                return "max_likelihood_calls"
-
-            setup_start = time.perf_counter()
-            proposal_revision = active_proposal_revision()
-            if config.proposal_scheme in ("s-rwalk", "mor-rwalk"):
-                if srwalk_geometry is None or srwalk_sampler is None:
-                    raise RuntimeError("s-rwalk queue state is not initialized")
-                # Match Dynesty: select every starting live point and proposal
-                # geometry in the coordinator before deriving worker seeds.
-                srwalk_factor = srwalk_geometry.factor_for_worst(live_theta[worst])
-                eligible = eligible_survivor_indices(
-                    live_log_psi0=live_log_psi0,
-                    live_tie_breakers=live_tie_breakers,
-                    worst=worst,
-                    threshold=threshold,
-                    threshold_tie_breaker=threshold_tie,
-                    tie_policy=config.tie_policy,
-                )
-                starts: list[EvaluatedPoint] = []
-                for _ in range(capacity):
-                    starting = prepare_srwalk_start(
-                        live_theta=live_theta,
-                        live_log_likelihood=live_log_likelihood,
-                        live_log_prior=live_log_prior,
-                        live_log_q0=live_log_q0,
-                        live_log_psi0=live_log_psi0,
-                        live_tie_breakers=live_tie_breakers,
-                        worst=worst,
-                        threshold=threshold,
-                        threshold_tie_breaker=threshold_tie,
-                        tie_policy=config.tie_policy,
-                        rng=self.rng,
-                        eligible=eligible,
-                    )
-                    if starting is None:
-                        return "insufficient_eligible_survivors"
-                    starts.append(starting)
-                rseeds: list[np.random.SeedSequence | np.random.Generator]
-                if capacity > 1 or config.parallel.backend != "compatibility":
-                    rseeds = list(_get_seed_sequence(self.rng, capacity))
-                else:
-                    rseeds = [self.rng]
-                tasks: list[SRWalkTask] = []
-                for starting, rseed in zip(starts, rseeds, strict=True):
-                    tasks.append(
-                        SRWalkTask(
-                            job_id=next_job_id,
-                            starting=starting,
-                            threshold=threshold,
-                            threshold_tie_breaker=threshold_tie,
-                            proposal_revision=proposal_revision,
-                            proposal_factor=srwalk_factor,
-                            tuning_revision=tuning_revision,
-                            scale=srwalk_sampler.scale,
-                            n_steps=srwalk_sampler.n_steps,
-                            rseed=rseed,
-                            max_likelihood_calls=job_call_budget,
-                            deadline=deadline,
-                            log_z_beta=beta_diagnostics.log_z_beta,
-                            created_iteration=niter,
-                        )
-                    )
-                    next_job_id += 1
-                if config.srwalk_settings.profile:
-                    srwalk_queue_setup_seconds += time.perf_counter() - setup_start
-                queue_accounting.queue_refills += 1
-                queue_accounting.queue_jobs_submitted += len(tasks)
-                execution.add_time(
-                    "task_preparation", time.perf_counter() - setup_start
-                )
-                if config.parallel.backend != "compatibility":
-                    width = config.parallel.chains_per_task
-                    for offset in range(0, len(tasks), width):
-                        group = tuple(tasks[offset : offset + width])
-                        calls = sum(task.max_likelihood_calls or 0 for task in group)
-                        if config.parallel.backend == "vectorized" or width > 1:
-                            pending.submit(
-                                build_srwalk_batch,
-                                group,
-                                n_chains=len(group),
-                                calls=calls,
-                            )
-                        else:
-                            pending.submit(
-                                build_srwalk_replacement,
-                                group[0],
-                                n_chains=1,
-                                calls=calls,
-                            )
-                    execution.peak_outstanding = max(
-                        execution.peak_outstanding, len(queue) + len(pending)
-                    )
-                    if config.parallel.scheduler == "epoch":
-                        while len(pending):
-                            receive_pending()
-                    return None
-                dispatch_start = time.perf_counter()
-                if worker_pool is None:  # pragma: no cover - queued mode owns a pool
-                    results = [build_srwalk_replacement(task) for task in tasks]
-                else:
-                    results = worker_pool.map(
-                        build_srwalk_replacement,
-                        tasks,
-                        chunksize=1,
-                    )
-                execution.add_time("map_wait", time.perf_counter() - dispatch_start)
-                if config.srwalk_settings.profile:
-                    srwalk_worker_dispatch_seconds += (
-                        time.perf_counter() - dispatch_start
-                    )
-            else:
-                snapshot = prepare_replacement_snapshot(
-                    threshold=threshold,
-                    threshold_tie_breaker=threshold_tie,
-                    worst=worst,
-                    live_theta=live_theta,
-                    live_log_likelihood=live_log_likelihood,
-                    live_log_prior=live_log_prior,
-                    live_log_q0=live_log_q0,
-                    live_log_psi0=live_log_psi0,
-                    live_tie_breakers=live_tie_breakers,
-                    proposal_revision=proposal_revision,
-                )
-                if capacity > 1 or config.parallel.backend != "compatibility":
-                    rseeds = list(_get_seed_sequence(self.rng, capacity))
-                else:
-                    rseeds = [self.rng]
-                jobs: list[ReplacementJob] = []
-                for rseed in rseeds:
-                    jobs.append(
-                        ReplacementJob(
-                            job_id=next_job_id,
-                            snapshot=snapshot,
-                            proposal_morph=self.proposal_morph,
-                            rseed=rseed,
-                            max_likelihood_calls=job_call_budget,
-                            deadline=deadline,
-                            log_z_beta=beta_diagnostics.log_z_beta,
-                            created_iteration=niter,
-                        )
-                    )
-                    next_job_id += 1
-                if config.srwalk_settings.profile:
-                    srwalk_queue_setup_seconds += time.perf_counter() - setup_start
-                queue_accounting.queue_refills += 1
-                queue_accounting.queue_jobs_submitted += len(jobs)
-                dispatch_start = time.perf_counter()
-                if worker_pool is None:  # pragma: no cover - queued mode owns a pool
-                    results = [build_replacement(job) for job in jobs]
-                else:
-                    results = worker_pool.map(
-                        build_replacement,
-                        jobs,
-                        chunksize=1,
-                    )
-                execution.add_time("map_wait", time.perf_counter() - dispatch_start)
-                if config.srwalk_settings.profile:
-                    srwalk_worker_dispatch_seconds += (
-                        time.perf_counter() - dispatch_start
-                    )
-            for result in results:
-                account_result(result)
-            queue.extend(results)
-            epoch_results = results
-            return None
-
-        while not termination_reason:
-            if niter >= config.max_iterations:
-                termination_reason = "max_iterations"
-                break
-            if (
-                config.max_likelihood_calls is not None
-                and evaluator.n_likelihood_calls >= config.max_likelihood_calls
-                and morph_pool is None
-                and (compatibility_mode or len(queue) + len(pending) == 0)
-            ):
-                termination_reason = "max_likelihood_calls"
-                break
-            if deadline is not None and time.monotonic() >= deadline:
-                termination_reason = "max_wall_time"
+            if trace.dead_points[-1]["remaining_dlogz"] < dlogz:
+                reason = "dlogz"
                 break
 
-            if self.adaptive_proposal_controller is not None and len(queue) == 0:
-                self.proposal_morph = self.adaptive_proposal_controller.update_if_due(
-                    iteration=niter,
-                    live_theta=live_theta,
-                )
-                if deadline is not None and time.monotonic() >= deadline:
-                    termination_reason = "max_wall_time"
-                    break
-
-            if config.tie_policy == "randomized_plateau":
-                worst = int(np.lexsort((live_tie_breakers, live_log_psi0))[0])
-            else:
-                worst = int(np.argmin(live_log_psi0))
-            threshold = float(live_log_psi0[worst])
-            threshold_tie = float(live_tie_breakers[worst])
-            attempt_uses_mcmc = False
-            try:
-                attempt: ConstrainedAttempt | None = None
-                if (
-                    assess_refill
-                    and pilot_seconds > 0
-                    and len(queue) + len(pending) == 0
-                ):
-                    # The pilot walk was committed in order. Choose the next
-                    # source using past costs, before generating fresh draws.
-                    settings = config.mor_rwalk_settings
-                    if settings is None:
-                        raise RuntimeError("Morph refill settings are missing")
-                    pool_size = settings.n_proposals
-                    acceptance = morph_accepts / max(1, morph_trials)
-                    morph_rate = morph_accepts / max(morph_eval_seconds, 1e-15)
-                    budget_ok = (
-                        config.max_likelihood_calls is None
-                        or evaluator.n_likelihood_calls + pool_size
-                        <= config.max_likelihood_calls
-                    )
-                    if (
-                        acceptance >= settings.refill_min_acceptance
-                        and morph_rate > 1.0 / pilot_seconds
-                        and budget_ok
-                        and morph_refills < settings.refill_max_batches
-                    ):
-                        refill_started = time.monotonic()
-                        coordinates = validate_proposal_sample(
-                            self.importance_morph.sample(pool_size, self.rng),
-                            n=pool_size,
-                            ndim=self.model.ndim,
-                        )
-                        evaluated = execution.evaluate(evaluator, coordinates)
-                        ties = self.rng.random(pool_size)
-                        indices = np.asarray(
-                            self.rng.permutation(pool_size), dtype=np.int64
-                        )
-                        morph_pool = _MorphReplacementPool(evaluated, indices, ties)
-                        morph_eval_seconds = time.monotonic() - refill_started
-                        execution.add_time("morph_refill", morph_eval_seconds)
-                        morph_refills += 1
-                        n_proposals += pool_size
-                        morph_accepts = morph_trials = 0
-                    assess_refill = False
-                    pilot_seconds = 0.0
-                if deadline is not None and time.monotonic() >= deadline:
-                    termination_reason = "max_wall_time"
-                    break
-                if morph_pool is not None:
-                    previous_cursor = morph_pool.cursor
-                    attempt = morph_pool.draw(
-                        threshold=threshold,
-                        threshold_tie_breaker=threshold_tie,
-                        tie_policy=config.tie_policy,
-                    )
-                    morph_trials += morph_pool.cursor - previous_cursor
-                    morph_accepts += int(attempt is not None)
-                    if attempt is None:
-                        settings = config.mor_rwalk_settings
-                        assess_refill = bool(
-                            settings is not None
-                            and settings.refill
-                            and morph_accepts > 0
-                            and morph_refills < settings.refill_max_batches
-                        )
-                        pilot_seconds = 0.0
-                        morph_pool = None
-
-                if attempt is None:
-                    walk_started = time.monotonic()
-                    attempt_uses_mcmc = config.proposal_scheme in (
-                        "s-rwalk",
-                        "en-rwalk",
-                        "mor-rwalk",
-                    )
-                    if compatibility_mode:
-                        before = _evaluation_counts(evaluator)
-                        queue_accounting.queue_refills += 1
-                        queue_accounting.queue_jobs_submitted += 1
-                        srwalk_factor = (
-                            srwalk_geometry.factor_for_worst(live_theta[worst])
-                            if srwalk_geometry is not None
-                            else None
-                        )
-                        serial_started = time.monotonic()
-                        attempt = _draw_replacement(
-                            config=config,
-                            evaluator=evaluator,
-                            proposal_morph=self.proposal_morph,
-                            live_theta=live_theta,
-                            live_log_likelihood=live_log_likelihood,
-                            live_log_prior=live_log_prior,
-                            live_log_q0=live_log_q0,
-                            live_log_psi0=live_log_psi0,
-                            live_tie_breakers=live_tie_breakers,
-                            worst=worst,
-                            threshold=threshold,
-                            threshold_tie_breaker=threshold_tie,
-                            rng=self.rng,
-                            deadline=deadline,
-                            srwalk_sampler=srwalk_sampler,
-                            srwalk_factor=srwalk_factor,
-                        )
-                        serial_finished = time.monotonic()
-                        execution.add_time(
-                            "serial_evolution", serial_finished - serial_started
-                        )
-                        if attempt.draw is None:
-                            queue_accounting.queue_candidates_failed += 1
-                        counts = _evaluation_delta(
-                            before,
-                            _evaluation_counts(evaluator),
-                        )
-                        execution.record(
-                            ReplacementResult(
-                                job_id=queue_accounting.queue_jobs_submitted - 1,
-                                attempt=attempt,
-                                threshold_at_creation=threshold,
-                                threshold_tie_breaker_at_creation=threshold_tie,
-                                proposal_revision=active_proposal_revision(),
-                                counts=counts,
-                                created_iteration=niter,
-                                started_at=serial_started,
-                                finished_at=serial_finished,
-                                execution_seconds=serial_finished - serial_started,
-                                worker_pid=os.getpid(),
-                                worker_threads=execution.thread_counts[0],
-                            ),
-                            niter,
-                        )
-                        queue_accounting.queue_jobs_completed += 1
-                        queue_accounting.prefetch_likelihood_calls += (
-                            counts.likelihood_calls
-                        )
-                        n_proposals += attempt.n_proposed
-                        record_srwalk_attempt(attempt)
-                        if attempt.draw is not None:
-                            queue_accounting.queue_candidates_consumed += 1
-                            queue_accounting.used_prefetch_likelihood_calls += (
-                                counts.likelihood_calls
-                            )
-                    else:
-                        selected: ReplacementResult | None = None
-                        last_failure: str | None = None
-                        while selected is None and not termination_reason:
-                            if rolling or len(queue) + len(pending) == 0:
-                                refill_failure = refill_queue(
-                                    worst=worst,
-                                    threshold=threshold,
-                                    threshold_tie=threshold_tie,
-                                )
-                                if refill_failure is not None:
-                                    termination_reason = refill_failure
-                                    break
-                            if len(queue) == 0 and len(pending):
-                                receive_pending()
-                            if deadline is not None and time.monotonic() >= deadline:
-                                termination_reason = "max_wall_time"
-                                break
-                            while len(queue):
-                                candidate = queue.popleft()
-                                age = niter - candidate.created_iteration
-                                queue_accounting.total_candidate_age += age
-                                queue_accounting.max_candidate_age = max(
-                                    queue_accounting.max_candidate_age, age
-                                )
-                                if config.parallel.backend != "compatibility" and (
-                                    candidate.attempt.draw is not None
-                                    or candidate.attempt.reason == "srwalk_stalled"
-                                ):
-                                    epoch_results.append(candidate)
-                                valid, rejection = queue.is_current_and_valid(
-                                    candidate,
-                                    threshold=threshold,
-                                    threshold_tie_breaker=threshold_tie,
-                                    proposal_revision=active_proposal_revision(),
-                                    tie_policy=config.tie_policy,
-                                )
-                                if rejection == "failed":
-                                    last_failure = (
-                                        candidate.attempt.reason
-                                        or "constrained_sampling_exhausted"
-                                    )
-                                elif rejection in (
-                                    "proposal_revision",
-                                    "reference_revision",
-                                ):
-                                    if candidate.attempt.draw is not None:
-                                        accounting = queue_accounting
-                                        accounting.queue_candidates_invalidated += 1
-                                elif rejection == "stale":
-                                    queue_accounting.queue_candidates_stale += 1
-                                elif valid:
-                                    selected = candidate
-                                    queue_accounting.queue_candidates_consumed += 1
-                                    queue_accounting.used_prefetch_likelihood_calls += (
-                                        candidate.counts.likelihood_calls
-                                    )
-                                if (
-                                    rolling
-                                    and len(epoch_results)
-                                    >= config.parallel.adaptation_interval
-                                ) or (not rolling and len(queue) + len(pending) == 0):
-                                    finish_proposal_epoch()
-                                if selected is not None:
-                                    break
-                            if (
-                                selected is None
-                                and len(queue) + len(pending) == 0
-                                and last_failure
-                            ):
-                                termination_reason = last_failure
-                        if selected is None:
-                            if termination_reason:
-                                if (
-                                    termination_reason
-                                    == "constrained_sampling_exhausted"
-                                    and config.tie_policy == "strict"
-                                    and np.count_nonzero(live_log_psi0 == threshold) > 1
-                                ):
-                                    termination_reason = "plateau_stall"
-                                break
-                            raise RuntimeError(
-                                "replacement queue produced no candidate"
-                            )
-                        attempt = selected.attempt
-                    if assess_refill and attempt.draw is not None:
-                        pilot_seconds = time.monotonic() - walk_started
-            except BaseException:
-                close_worker_pool(terminate=True)
-                progress_reporter.close("error")
-                raise
-            if attempt is None:  # pragma: no cover - exhaustive branches above
-                raise RuntimeError("replacement attempt was not initialized")
-            if attempt.draw is None:
-                termination_reason = attempt.reason or "constrained_sampling_exhausted"
-                if (
-                    termination_reason == "constrained_sampling_exhausted"
-                    and config.tie_policy == "strict"
-                    and np.count_nonzero(live_log_psi0 == threshold) > 1
-                ):
-                    termination_reason = "plateau_stall"
-                break
-
-            commit_started = time.monotonic()
-            point = attempt.draw.point
-            iteration = niter + 1
-            log_x, log_delta_x, log_weight = dead_log_contribution(
-                iteration, self.n_live, threshold
-            )
-            outgoing_theta = np.array(live_theta[worst], copy=True)
-            dead_points.append(outgoing_theta)
-            dead_log_likelihood.append(float(live_log_likelihood[worst]))
-            dead_log_prior.append(float(live_log_prior[worst]))
-            dead_log_q0.append(float(live_log_q0[worst]))
-            dead_log_psi0.append(threshold)
-            dead_tie_breakers.append(threshold_tie)
-            dead_log_x.append(log_x)
-            dead_log_delta_x.append(log_delta_x)
-            dead_log_weights.append(log_weight)
-
-            _commit_replacement(
-                worst=worst,
-                point=point,
-                live_theta=live_theta,
-                live_log_likelihood=live_log_likelihood,
-                live_log_prior=live_log_prior,
-                live_log_q0=live_log_q0,
-                live_log_psi0=live_log_psi0,
-                live_tie_breakers=live_tie_breakers,
-            )
-            if srwalk_geometry is not None:
-                srwalk_geometry.commit_replacement(
-                    outgoing=outgoing_theta,
-                    incoming=point.theta,
-                    live_theta=live_theta,
-                )
-            niter = iteration
-
-            logz_dead, dead_log_psi_mean = update_log_weighted_mean(
-                logz_dead,
-                dead_log_psi_mean,
-                log_weight,
-                threshold,
-            )
-            live_stats = (
-                live_log_stats(live_log_psi0)
-                if config.parallel.backend != "compatibility"
+        metadata = deepcopy(getattr(self.importance, "metadata", {}))
+        metadata.setdefault("importance_type", type(self.importance).__name__)
+        metadata.setdefault("coordinate_system", "model (identity)")
+        metadata.setdefault("morph_version", None)
+        metadata.setdefault("morph_configuration", None)
+        metadata.setdefault("n_training_samples", 0)
+        metadata.update(beta=1.0, parameter_names=list(self.model.parameter_names))
+        fit_diagnostics = deepcopy(getattr(self.importance, "diagnostics", {}))
+        training = fit_diagnostics.get("log_q_training", {})
+        diagnostics = {
+            "fit": fit_diagnostics,
+            "pre_run": validation_diagnostics,
+            "training_logq_mean": training.get("mean"),
+            "training_logq_std": training.get("std"),
+            "initial_live_logq_mean": float(np.mean(initial_logq)),
+            "initial_live_logq_std": float(np.std(initial_logq)),
+            "initial_live_logpsi_std": (
+                float(np.std(initial_logpsi))
+                if np.all(np.isfinite(initial_logpsi))
                 else None
-            )
-            live_normalizer = None if live_stats is None else live_stats.log_normalizer
-            logz_live = estimated_live_logz(
-                log_x, live_log_psi0, live_log_normalizer=live_normalizer
-            )
-            logz_total = float(np.logaddexp(logz_dead, logz_live))
-            information = estimate_information(
-                logz_dead=logz_dead,
-                dead_log_psi_mean=dead_log_psi_mean,
-                logz_live=logz_live,
-                live_log_psi=live_log_psi0,
-                logz_total=logz_total,
-                live_log_normalizer=live_normalizer,
-            )
-            logzerr = float(
-                np.hypot(
-                    np.sqrt(information / self.n_live),
-                    beta_diagnostics.log_z_beta_error,
-                )
-            )
-            stability_history = (
-                *history_logz_total[-(stopping_policy.stability_window - 1) :],
-                logz_total,
-            )
-            stopping_metrics = calculate_stopping_metrics(
-                live_log_psi=live_log_psi0,
-                logz_dead=logz_dead,
-                logz_live=logz_live,
-                logz_total=logz_total,
-                logz_history=stability_history,
-                logzerr=logzerr,
-                stability_window=stopping_policy.stability_window,
-                precomputed_live_ess=None
-                if live_stats is None
-                else live_stats.effective_sample_size,
-            )
-            stopping_decision = evaluate_stopping_policy(
-                metrics=stopping_metrics,
-                policy=stopping_policy,
-                niter=niter,
-                previous_streak=stopping_streak,
-            )
-            stopping_streak = stopping_decision.streak
-            elapsed = time.monotonic() - start
-            history_logz_dead.append(logz_dead)
-            history_logz_live.append(logz_live)
-            history_logz_total.append(logz_total)
-            history_information.append(information)
-            history_logzerr.append(logzerr)
-            history_remaining_fraction.append(stopping_metrics.remaining_fraction)
-            history_remaining_dlogz.append(stopping_metrics.remaining_dlogz)
-            history_live_ess.append(stopping_metrics.live_ess)
-            history_live_mean_rse.append(stopping_metrics.live_mean_rse)
-            history_live_logz_error.append(stopping_metrics.live_logz_error)
-            history_logz_stability.append(stopping_metrics.logz_stability)
-            history_stopping_streak.append(stopping_streak)
-            history_live_min.append(float(np.min(live_log_psi0)))
-            record_display = (
-                niter == 1
-                or niter % config.parallel.diagnostic_interval == 0
-                or stopping_decision.should_stop
-                or niter == config.max_iterations
-            )
-            history_live_median.append(
-                float(np.median(live_log_psi0)) if record_display else float("nan")
-            )
-            history_live_max.append(float(np.max(live_log_psi0)))
-            history_proposals.append(attempt.n_proposed)
-            history_likelihood_calls.append(evaluator.n_likelihood_calls)
-            history_acceptance.append(niter / n_proposals)
-            if attempt_uses_mcmc:
-                history_mh_acceptance.append(attempt.n_accepted / attempt.n_proposed)
-                history_constraint_pass.append(attempt.n_valid / attempt.n_proposed)
-                history_mcmc_accepted.append(attempt.n_accepted)
-                history_mcmc_moved.append(attempt.n_moved)
-                history_mcmc_completed.append(attempt.n_completed)
-            else:
-                history_mh_acceptance.append(float("nan"))
-                history_constraint_pass.append(float("nan"))
-                history_mcmc_accepted.append(0)
-                history_mcmc_moved.append(0)
-                history_mcmc_completed.append(0)
-            if config.proposal_scheme == "en-rwalk":
-                if tuple(stat.name for stat in attempt.ensemble_move_stats) != (
-                    "de",
-                    "stretch",
-                    "gaussian",
-                ):
-                    raise RuntimeError(
-                        "ensemble move statistics do not use canonical move order"
-                    )
-                ensemble_move_proposed.append(
-                    tuple(stat.n_proposed for stat in attempt.ensemble_move_stats)
-                )
-                ensemble_move_valid.append(
-                    tuple(stat.n_valid for stat in attempt.ensemble_move_stats)
-                )
-                ensemble_move_accepted.append(
-                    tuple(stat.n_accepted for stat in attempt.ensemble_move_stats)
-                )
-                ensemble_move_moved.append(
-                    tuple(stat.n_moved for stat in attempt.ensemble_move_stats)
-                )
-            history_elapsed.append(elapsed)
-            if self.adaptive_proposal_controller is None:
-                proposal_revision = 0
-                proposal_update_attempts = 0
-                proposal_update_failures = 0
-            else:
-                proposal_revision = self.adaptive_proposal_controller.revision
-                proposal_update_attempts = (
-                    self.adaptive_proposal_controller.update_attempts
-                )
-                proposal_update_failures = (
-                    self.adaptive_proposal_controller.update_failures
-                )
-            history_proposal_revision.append(proposal_revision)
-            history_proposal_update_attempts.append(proposal_update_attempts)
-            history_proposal_update_failures.append(proposal_update_failures)
-
-            execution.add_time(
-                "coordinator_commit_stopping", time.monotonic() - commit_started
-            )
-            if progress_reporter.is_active and record_display:
-                progress_info: dict[str, float | int] = {
-                    "iteration": niter,
-                    "max_iterations": config.max_iterations,
-                    "nlive": config.n_live,
-                    "likelihood_calls": evaluator.n_likelihood_calls,
-                    "proposals": n_proposals,
-                    "proposals_iteration": attempt.n_proposed,
-                    "efficiency_percent": 100.0 * niter / n_proposals,
-                    "logz": logz_total,
-                    "logzerr": logzerr,
-                    "information": information,
-                    "logz_dead": logz_dead,
-                    "logz_live": logz_live,
-                    "remaining_fraction": stopping_metrics.remaining_fraction,
-                    "remaining_dlogz": stopping_metrics.remaining_dlogz,
-                    "live_ess": stopping_metrics.live_ess,
-                    "live_mean_rse": stopping_metrics.live_mean_rse,
-                    "live_logz_error": stopping_metrics.live_logz_error,
-                    "logz_stability": stopping_metrics.logz_stability,
-                    "stopping_streak": stopping_streak,
-                    "stopping_consecutive": stopping_policy.consecutive,
-                    "threshold": threshold,
-                    "live_min_log_psi": history_live_min[-1],
-                    "live_median_log_psi": history_live_median[-1],
-                    "live_max_log_psi": history_live_max[-1],
-                    "elapsed_seconds": elapsed,
-                    "proposal_revision": proposal_revision,
-                    "proposal_update_attempts": proposal_update_attempts,
-                    "proposal_update_failures": proposal_update_failures,
-                    "mh_acceptance_fraction": history_mh_acceptance[-1],
-                    "constraint_pass_fraction": history_constraint_pass[-1],
-                    "mcmc_accepted": history_mcmc_accepted[-1],
-                    "mcmc_moved": history_mcmc_moved[-1],
-                    "mcmc_completed": history_mcmc_completed[-1],
-                    "queue_jobs_submitted": queue_accounting.queue_jobs_submitted,
-                    "queue_jobs_completed": queue_accounting.queue_jobs_completed,
-                    "queue_candidates_consumed": (
-                        queue_accounting.queue_candidates_consumed
+            ),
+            "final_live_logpsi_std": (
+                float(np.std([point.log_psi for point in live]))
+                if all(np.isfinite(point.log_psi) for point in live)
+                else None
+            ),
+            "n_support_leaks": int(support_leaks),
+        }
+        result = NISResult.from_points(
+            parameter_names=self.model.parameter_names,
+            dead=dead,
+            final_live=live,
+            trace=trace,
+            seed=self.seed,
+            dlogz=float(dlogz),
+            n_likelihood_calls=self.evaluate.n_likelihood_calls,
+            n_prior_calls=self.evaluate.n_prior_calls,
+            n_prior_rejected=self.evaluate.n_prior_rejected,
+            runtime_seconds=perf_counter() - started,
+            termination_reason=reason,
+            morph_description=metadata["importance_type"],
+            morph_version=metadata["morph_version"],
+            importance=metadata,
+            importance_diagnostics=diagnostics,
+            de_settings={
+                "requested": asdict(self._de_requested),
+                "resolved": asdict(self._de),
+                "adaptation": self._de_adaptation_metadata,
+                "recovery": {
+                    "max_retries": self._de_retries,
+                    "max_steps_per_attempt": self._de_max_steps,
+                    "policy": (
+                        "fail_fast"
+                        if not self._de_retries
+                        else "restart_smaller_scale"
+                        if (self._move_weights.de or self._rwalk is not None)
+                        else "restart_longer_walk"
                     ),
-                    "queue_candidates_stale": (queue_accounting.queue_candidates_stale),
-                    "queue_candidates_invalidated": (
-                        queue_accounting.queue_candidates_invalidated
-                    ),
-                    "queue_refills": queue_accounting.queue_refills,
-                    "prefetch_likelihood_calls": (
-                        queue_accounting.prefetch_likelihood_calls
-                    ),
-                    "used_prefetch_likelihood_calls": (
-                        queue_accounting.used_prefetch_likelihood_calls
-                    ),
-                }
-                if config.dlogz is not None:
-                    progress_info["stopping_tolerance"] = config.dlogz
-                if config.proposal_scheme == "mor-rwalk":
-                    progress_info["morph_pool_remaining"] = (
-                        0 if morph_pool is None else morph_pool.remaining
-                    )
-                    progress_info["using_srwalk"] = int(attempt_uses_mcmc)
-                for evaluation in stopping_decision.evaluations:
-                    progress_info[f"criterion_{evaluation.name}_met"] = int(
-                        evaluation.met
-                    )
-                progress_reporter.update(progress_info)
-            if stopping_decision.should_stop:
-                termination_reason = (
-                    "remaining_evidence"
-                    if config.dlogz is not None
-                    else "stopping_criteria"
-                )
-
-        while len(pending):
-            receive_pending()
-        discarded_results = queue.clear()
-        queue_accounting.queue_candidates_unused += len(discarded_results)
-        finalization_started = time.monotonic()
-        queue_accounting.queue_candidates_invalidated += sum(
-            result.attempt.draw is not None for result in discarded_results
-        )
-        close_worker_pool(terminate=False)
-        queue_diagnostics = queue_accounting.freeze()
-        srwalk_diagnostics = None
-        if (
-            config.proposal_scheme in ("s-rwalk", "mor-rwalk")
-            and config.srwalk_settings.profile
-        ):
-            if srwalk_geometry is None:  # pragma: no cover - initialized above
-                raise RuntimeError("s-rwalk geometry is not initialized")
-            srwalk_diagnostics = SRWalkDiagnostics(
-                geometry_updates=srwalk_geometry.n_updates,
-                geometry_rebuilds=srwalk_geometry.n_rebuilds,
-                factor_refreshes=srwalk_geometry.n_factorizations,
-                completed_walks=srwalk_completed_walks,
-                geometry_update_seconds=srwalk_geometry.update_seconds,
-                geometry_rebuild_seconds=srwalk_geometry.rebuild_seconds,
-                factorization_seconds=(
-                    srwalk_geometry.factorization_seconds
-                    + srwalk_attempt_factorization_seconds
+                    "attempts": self._de_recovery_history,
+                },
+                "history": (
+                    self._de_controller.history
+                    if self._de_controller is not None
+                    else []
                 ),
-                proposal_linear_algebra_seconds=srwalk_proposal_seconds,
-                prior_seconds=evaluator.prior_seconds - initial_prior_seconds,
-                likelihood_seconds=(
-                    evaluator.likelihood_seconds - initial_likelihood_seconds
+            },
+            move_settings={
+                "requested_weights": asdict(self._move_weights),
+                "weights": self._move_weights.probabilities,
+                "final_weights": (
+                    self._move_weight_controller.current.probabilities
+                    if self._move_weight_controller is not None
+                    else self._move_weights.probabilities
                 ),
-                q0_seconds=evaluator.q0_seconds - initial_q0_seconds,
-                queue_setup_seconds=srwalk_queue_setup_seconds,
-                worker_dispatch_seconds=srwalk_worker_dispatch_seconds,
-                total_squared_displacement=srwalk_total_squared_displacement,
-                stale_candidates=queue_diagnostics.queue_candidates_stale,
-                completed_candidates=queue_diagnostics.queue_jobs_completed,
-            )
-        progress_reporter.close(termination_reason)
-        final_log_x = -niter / self.n_live
-        quadrature = finalize_quadrature(
-            dead_log_weights,
-            dead_log_psi0,
-            final_log_x,
-            live_log_psi0,
-            self.n_live,
-        )
-        history = RunHistory(
-            iteration=np.arange(1, niter + 1, dtype=np.int64),
-            discarded_log_psi=np.asarray(dead_log_psi0),
-            log_x=np.asarray(dead_log_x),
-            log_delta_x=np.asarray(dead_log_delta_x),
-            logz_dead=np.asarray(history_logz_dead),
-            logz_live=np.asarray(history_logz_live),
-            logz_total=np.asarray(history_logz_total),
-            information=np.asarray(history_information),
-            logzerr=np.asarray(history_logzerr),
-            remaining_fraction=np.asarray(history_remaining_fraction),
-            remaining_dlogz=np.asarray(history_remaining_dlogz),
-            live_ess=np.asarray(history_live_ess),
-            live_mean_rse=np.asarray(history_live_mean_rse),
-            live_logz_error=np.asarray(history_live_logz_error),
-            logz_stability=np.asarray(history_logz_stability),
-            stopping_streak=np.asarray(history_stopping_streak, dtype=np.int64),
-            live_min_log_psi=np.asarray(history_live_min),
-            live_median_log_psi=np.asarray(history_live_median),
-            live_max_log_psi=np.asarray(history_live_max),
-            proposals=np.asarray(history_proposals, dtype=np.int64),
-            likelihood_calls=np.asarray(history_likelihood_calls, dtype=np.int64),
-            acceptance_fraction=np.asarray(history_acceptance),
-            mh_acceptance_fraction=np.asarray(history_mh_acceptance),
-            constraint_pass_fraction=np.asarray(history_constraint_pass),
-            mcmc_accepted=np.asarray(history_mcmc_accepted, dtype=np.int64),
-            mcmc_moved=np.asarray(history_mcmc_moved, dtype=np.int64),
-            mcmc_completed=np.asarray(history_mcmc_completed, dtype=np.int64),
-            elapsed_seconds=np.asarray(history_elapsed),
-            proposal_revision=np.asarray(history_proposal_revision, dtype=np.int64),
-            proposal_update_attempts=np.asarray(
-                history_proposal_update_attempts, dtype=np.int64
-            ),
-            proposal_update_failures=np.asarray(
-                history_proposal_update_failures, dtype=np.int64
-            ),
-        )
-        success = termination_reason in SCIENTIFIC_TERMINATION_REASONS
-        warnings: list[str] = []
-        if (
-            config.beta < 1.0
-            and beta_diagnostics.mc_effective_sample_size < beta_diagnostics.pool_size
-        ):
-            warnings.append(
-                "beta Monte Carlo ESS is below the requested tempered-pool "
-                "size; increase beta_mc_samples or use a beta closer to one."
-            )
-        if config.tie_policy == "randomized_plateau":
-            warnings.append(
-                "randomized_plateau augments the pseudo-prior with stored "
-                "Uniform(0, 1) tie breakers."
-            )
-        importance_metadata = getattr(self.importance_morph, "metadata", None)
-        proposal_updates = (
-            ()
-            if self.adaptive_proposal_controller is None
-            else self.adaptive_proposal_controller.records
-        )
-        ensemble_move_history = (
-            EnsembleMoveHistory(
-                names=("de", "stretch", "gaussian"),
-                proposed=np.asarray(ensemble_move_proposed, dtype=np.int64).reshape(
-                    niter, 3
+                "move_adapt": self._move_weight_controller is not None,
+                "weight_history": (
+                    self._move_weight_controller.history
+                    if self._move_weight_controller is not None
+                    else []
                 ),
-                valid=np.asarray(ensemble_move_valid, dtype=np.int64).reshape(niter, 3),
-                accepted=np.asarray(
-                    ensemble_move_accepted,
-                    dtype=np.int64,
-                ).reshape(niter, 3),
-                moved=np.asarray(ensemble_move_moved, dtype=np.int64).reshape(niter, 3),
-            )
-            if config.proposal_scheme == "en-rwalk"
-            else None
+                "weight_adaptation_metric": "capped_standardized_jump_per_proposal",
+                "stretch_scale": self._stretch_scale,
+                "rwalk_scale": self._rwalk_scale,
+                "rwalk_adapt": self._rwalk is not None,
+                "rwalk_target_acceptance": self._rwalk_target_acceptance,
+                "final_rwalk_scale": (
+                    self._rwalk.current
+                    if self._rwalk is not None
+                    else self._rwalk_scale
+                ),
+                "rwalk_history": self._rwalk.history if self._rwalk is not None else [],
+                "displacement_metric": (
+                    "diagonal" if self._move_weights.rwalk else "full_covariance"
+                ),
+                "selection": "per_proposal",
+                "history": self._move_history,
+                "morph_phase": self._morph_metadata(),
+            },
+            max_iterations=int(max_iterations),
         )
-        final_state = copy.deepcopy(self.rng.bit_generator.state)
-        ndim = self.model.ndim
-        result = NISMOResult(
-            logz=quadrature.logz,
-            logzerr=float(
-                np.hypot(
-                    quadrature.logzerr,
-                    beta_diagnostics.log_z_beta_error,
-                )
-            ),
-            information=quadrature.information,
-            success=success,
-            termination_reason=termination_reason,
-            niter=niter,
-            nlive=self.n_live,
-            n_likelihood_calls=evaluator.n_likelihood_calls,
-            n_prior_calls=evaluator.n_prior_calls,
-            n_proposals=n_proposals,
-            parameter_names=tuple(self.model.parameter_names),
-            dead_points=np.asarray(dead_points, dtype=float).reshape(niter, ndim),
-            dead_log_likelihood=np.asarray(dead_log_likelihood),
-            dead_log_prior=np.asarray(dead_log_prior),
-            dead_log_q0=np.asarray(dead_log_q0),
-            dead_log_psi0=np.asarray(dead_log_psi0),
-            dead_tie_breakers=np.asarray(dead_tie_breakers),
-            dead_log_x=np.asarray(dead_log_x),
-            dead_log_weights=np.asarray(dead_log_weights),
-            final_live_points=live_theta,
-            final_live_log_likelihood=live_log_likelihood,
-            final_live_log_prior=live_log_prior,
-            final_live_log_q0=live_log_q0,
-            final_live_log_psi0=live_log_psi0,
-            final_live_tie_breakers=live_tie_breakers,
-            log_posterior_weights=quadrature.log_posterior_weights,
-            history=history,
-            config=config,
-            beta_diagnostics=beta_diagnostics,
-            rng_bit_generator=self.rng.bit_generator.__class__.__name__,
-            rng_state_initial=repr(initial_state),
-            rng_state_final=repr(final_state),
-            importance_morph_description=repr(importance_metadata),
-            proposal_updates=proposal_updates,
-            nonfinite_counts=(
-                ("outside_prior", evaluator.outside_prior),
-                ("zero_likelihood", evaluator.zero_likelihood),
-            ),
-            warnings=tuple(warnings),
-            queue_diagnostics=queue_diagnostics,
-            ensemble_move_history=ensemble_move_history,
-            srwalk_diagnostics=srwalk_diagnostics,
-            execution_diagnostics=execution.freeze(),
+        progress.update(
+            dead=dead,
+            live=live,
+            ncall=self.evaluate.n_likelihood_calls,
+            dlogz=dlogz,
+            status=reason,
         )
-        execution.add_time("finalization", time.monotonic() - finalization_started)
-        execution.add_time("run_total", time.monotonic() - start)
-        result = replace(result, execution_diagnostics=execution.freeze())
-        if self.output_path is not None:
-            result.save(self.output_path)
         return result
